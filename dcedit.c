@@ -1,0 +1,4538 @@
+/* dcedit - a text editor in the style of MS-DOS Edit for Linux terminals.
+ *
+ * One C file, libc only.  It is made for use over SSH: the screen is drawn
+ * into a cell buffer and only the cells that changed are sent.
+ *
+ * Contents:  1 utilities   2 UTF-8      3 text buffer   4 undo
+ *            5 colours     6 screen     7 input         8 syntax colours
+ *            9 files      10 drawing   11 dialogs      12 search
+ *           13 commands   14 menus     15 main
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define VERSION "1.0.0"
+#define LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* ---- 1 utilities ------------------------------------------------------ */
+
+static void die(const char *why) __attribute__((noreturn));
+
+static void *xrealloc(void *p, size_t n)
+{
+    void *q = realloc(p, n ? n : 1);
+    if (!q)
+        die("out of memory");
+    return q;
+}
+
+static void *xmalloc(size_t n) { return xrealloc(NULL, n); }
+
+static void *xcalloc(size_t n, size_t sz)
+{
+    void *p = calloc(n ? n : 1, sz);
+    if (!p)
+        die("out of memory");
+    return p;
+}
+
+static char *xstrdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    return memcpy(xmalloc(n), s, n);
+}
+
+static int imin(int a, int b) { return a < b ? a : b; }
+static int imax(int a, int b) { return a > b ? a : b; }
+static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? imax(lo, hi) : v; }
+
+/* growing byte string */
+typedef struct {
+    char  *s;
+    size_t n, cap;
+} Str;
+
+static void str_add(Str *b, const char *s, size_t n)
+{
+    if (b->n + n > b->cap) {
+        b->cap = (b->n + n) * 2 + 64;
+        b->s = xrealloc(b->s, b->cap);
+    }
+    if (n)
+        memcpy(b->s + b->n, s, n);
+    b->n += n;
+}
+
+static void str_puts(Str *b, const char *s) { str_add(b, s, strlen(s)); }
+
+static const char *base_name(const char *p)
+{
+    const char *s = strrchr(p, '/');
+    return s && s[1] ? s + 1 : p;
+}
+
+/* ---- 2 UTF-8 ---------------------------------------------------------- */
+
+#define BAD 0xDC00u /* BAD | byte marks a byte that is not valid UTF-8 */
+
+static int dec(const char *str, int n, uint32_t *cp)
+{
+    const unsigned char *s = (const unsigned char *)str;
+    uint32_t c = s[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    int l = c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 0;
+    if (l && l <= n) {
+        uint32_t v = c & (0x7fu >> l);
+        int i = 1;
+        for (; i < l && (s[i] & 0xc0) == 0x80; i++)
+            v = v << 6 | (s[i] & 0x3fu);
+        if (i == l && !(l == 3 && (v < 0x800 || (v >= 0xd800 && v < 0xe000))) &&
+            !(l == 4 && (v < 0x10000 || v > 0x10ffff))) {
+            *cp = v;
+            return l;
+        }
+    }
+    *cp = BAD | c;
+    return 1;
+}
+
+static int enc(uint32_t c, char *o)
+{
+    if (c < 0x80) {
+        o[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800) {
+        o[0] = (char)(0xc0 | c >> 6);
+        o[1] = (char)(0x80 | (c & 63));
+        return 2;
+    }
+    if (c < 0x10000) {
+        o[0] = (char)(0xe0 | c >> 12);
+        o[1] = (char)(0x80 | (c >> 6 & 63));
+        o[2] = (char)(0x80 | (c & 63));
+        return 3;
+    }
+    o[0] = (char)(0xf0 | c >> 18);
+    o[1] = (char)(0x80 | (c >> 12 & 63));
+    o[2] = (char)(0x80 | (c >> 6 & 63));
+    o[3] = (char)(0x80 | (c & 63));
+    return 4;
+}
+
+static bool in_table(const uint32_t (*t)[2], int n, uint32_t c)
+{
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int m = (lo + hi) / 2;
+        if (c < t[m][0])
+            hi = m - 1;
+        else if (c > t[m][1])
+            lo = m + 1;
+        else
+            return true;
+    }
+    return false;
+}
+
+/* number of terminal cells, without depending on the locale */
+static int cwidth(uint32_t c)
+{
+    static const uint32_t ZERO[][2] = {
+        {0x300, 0x36f},   {0x483, 0x489},   {0x591, 0x5bd},   {0x5bf, 0x5bf},   {0x5c1, 0x5c2},
+        {0x5c4, 0x5c5},   {0x610, 0x61a},   {0x64b, 0x65f},   {0x670, 0x670},   {0x6d6, 0x6dc},
+        {0x6df, 0x6e4},   {0x6e7, 0x6e8},   {0x6ea, 0x6ed},   {0x93c, 0x93c},   {0x941, 0x948},
+        {0x94d, 0x94d},   {0xe31, 0xe31},   {0xe34, 0xe3a},   {0xe47, 0xe4e},   {0x1ab0, 0x1aff},
+        {0x1dc0, 0x1dff}, {0x200b, 0x200f}, {0x202a, 0x202e}, {0x2060, 0x2064}, {0x20d0, 0x20ff},
+        {0x302a, 0x302d}, {0x3099, 0x309a}, {0xfe00, 0xfe0f}, {0xfe20, 0xfe2f}, {0xfeff, 0xfeff},
+        {0xe0100, 0xe01ef},
+    };
+    static const uint32_t WIDE[][2] = {
+        {0x1100, 0x115f},   {0x231a, 0x231b},   {0x2329, 0x232a},   {0x23e9, 0x23ec},
+        {0x23f0, 0x23f0},   {0x23f3, 0x23f3},   {0x25fd, 0x25fe},   {0x2614, 0x2615},
+        {0x2648, 0x2653},   {0x267f, 0x267f},   {0x2693, 0x2693},   {0x26a1, 0x26a1},
+        {0x26aa, 0x26ab},   {0x26bd, 0x26be},   {0x26c4, 0x26c5},   {0x26ce, 0x26ce},
+        {0x26d4, 0x26d4},   {0x26ea, 0x26ea},   {0x26f2, 0x26f3},   {0x26f5, 0x26f5},
+        {0x26fa, 0x26fa},   {0x26fd, 0x26fd},   {0x2705, 0x2705},   {0x270a, 0x270b},
+        {0x2728, 0x2728},   {0x274c, 0x274c},   {0x274e, 0x274e},   {0x2753, 0x2755},
+        {0x2757, 0x2757},   {0x2795, 0x2797},   {0x27b0, 0x27b0},   {0x27bf, 0x27bf},
+        {0x2b1b, 0x2b1c},   {0x2b50, 0x2b50},   {0x2b55, 0x2b55},   {0x2e80, 0x3029},
+        {0x302e, 0x303e},   {0x3041, 0x3098},   {0x309b, 0xa4cf},   {0xa960, 0xa97f},
+        {0xac00, 0xd7a3},   {0xf900, 0xfaff},   {0xfe30, 0xfe6f},   {0xff00, 0xff60},
+        {0xffe0, 0xffe6},   {0x16fe0, 0x18cff}, {0x1b000, 0x1b2ff}, {0x1f004, 0x1f004},
+        {0x1f0cf, 0x1f0cf}, {0x1f18e, 0x1f18e}, {0x1f191, 0x1f19a}, {0x1f200, 0x1f320},
+        {0x1f32d, 0x1f335}, {0x1f337, 0x1f37c}, {0x1f37e, 0x1f393}, {0x1f3a0, 0x1f3ca},
+        {0x1f3cf, 0x1f3d3}, {0x1f3e0, 0x1f3f0}, {0x1f3f4, 0x1f3f4}, {0x1f3f8, 0x1f43e},
+        {0x1f440, 0x1f440}, {0x1f442, 0x1f4fc}, {0x1f4ff, 0x1f53d}, {0x1f54b, 0x1f54e},
+        {0x1f550, 0x1f567}, {0x1f57a, 0x1f57a}, {0x1f595, 0x1f596}, {0x1f5a4, 0x1f5a4},
+        {0x1f5fb, 0x1f64f}, {0x1f680, 0x1f6c5}, {0x1f6cc, 0x1f6cc}, {0x1f6d0, 0x1f6d2},
+        {0x1f6d5, 0x1f6d7}, {0x1f6dc, 0x1f6df}, {0x1f6eb, 0x1f6ec}, {0x1f6f4, 0x1f6fc},
+        {0x1f7e0, 0x1f7eb}, {0x1f7f0, 0x1f7f0}, {0x1f90c, 0x1f93a}, {0x1f93c, 0x1f945},
+        {0x1f947, 0x1f9ff}, {0x1fa70, 0x1faff}, {0x20000, 0x3fffd},
+    };
+    if (c < 0x300)
+        return 1;
+    if (in_table(ZERO, LEN(ZERO), c))
+        return 0;
+    return c >= 0x1100 && in_table(WIDE, LEN(WIDE), c) ? 2 : 1;
+}
+
+static int next_char(const char *s, int n, int i)
+{
+    uint32_t c;
+    if (i >= n)
+        return n;
+    i += dec(s + i, n - i, &c);
+    while (i < n && (s[i] & 0x80)) { /* keep combining marks with their base */
+        int l = dec(s + i, n - i, &c);
+        if (cwidth(c))
+            break;
+        i += l;
+    }
+    return i;
+}
+
+static int prev_char(const char *s, int i)
+{
+    while (i > 0) {
+        uint32_t c;
+        int j = i - 1;
+        while (j > 0 && i - j < 4 && (s[j] & 0xc0) == 0x80)
+            j--;
+        if (dec(s + j, i - j, &c) != i - j) {
+            j = i - 1;
+            c = BAD;
+        }
+        i = j;
+        if (cwidth(c))
+            break;
+    }
+    return i;
+}
+
+static bool is_word(char c) { return isalnum((unsigned char)c) || c == '_' || (c & 0x80); }
+
+/* ---- 3 text buffer ----------------------------------------------------
+ * The file is read into one block and every line points into it.  A line
+ * gets memory of its own when it is first changed.  The line table is a
+ * gap buffer, so adding lines in one place does not move the whole table. */
+
+#define LINE_MAX_LEN ((1u << 28) - 64)
+
+typedef struct {
+    char    *s;
+    uint32_t len;
+    uint32_t cap : 28; /* 0: s points into the file block */
+    uint32_t st : 4;   /* syntax state at the end of the line */
+} Line;
+
+typedef struct {
+    int y, x; /* line and byte offset */
+} Pos;
+
+typedef struct {
+    char  *s;
+    size_t len, cap;
+    Pos    p;      /* where the text starts */
+    Pos    before; /* cursor before the change */
+    uint32_t grp;
+    bool   ins;
+} Op;
+
+typedef struct Lang Lang;
+
+typedef struct {
+    char *path; /* NULL: untitled */
+    char *blob;
+    Line *a;
+    int   n, gs, gl, cap; /* lines, gap start, gap length, table size */
+    Pos   c, an;          /* cursor, selection anchor */
+    bool  sel, mark;
+    int   want; /* column that up and down try to keep, -1: none */
+    int   top, left;
+    bool  follow; /* scroll to the cursor */
+    bool  crlf, latin1, readonly, meta_dirty, spaces;
+    int   step; /* indentation step when using spaces */
+    const Lang *lang;
+    int   hlv; /* lines with a valid syntax state */
+    Op   *op;
+    int   nop, opcap, upos, saved;
+    size_t opbytes;
+    uint32_t grp;
+    int   gdepth, joinkind;
+    bool  exists;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+} Buf;
+
+static int pos_cmp(Pos a, Pos b) { return a.y != b.y ? (a.y < b.y ? -1 : 1) : (a.x > b.x) - (a.x < b.x); }
+
+static Line *ln(const Buf *b, int i) { return &b->a[i < b->gs ? i : i + b->gl]; }
+
+static void lines_gap(Buf *b, int at, int need)
+{
+    if (b->gl < need) {
+        if (b->n > INT_MAX / 2 - need - 1024)
+            die("too many lines");
+        int grow = need + b->n / 8 + 64, tail = b->n - b->gs;
+        b->a = xrealloc(b->a, (size_t)(b->n + b->gl + grow) * sizeof *b->a);
+        memmove(b->a + b->gs + b->gl + grow, b->a + b->gs + b->gl, (size_t)tail * sizeof *b->a);
+        b->gl += grow;
+        b->cap = b->n + b->gl;
+    }
+    if (at < b->gs)
+        memmove(b->a + at + b->gl, b->a + at, (size_t)(b->gs - at) * sizeof *b->a);
+    else if (at > b->gs)
+        memmove(b->a + b->gs, b->a + b->gs + b->gl, (size_t)(at - b->gs) * sizeof *b->a);
+    b->gs = at;
+}
+
+static void lines_insert(Buf *b, int at, int k)
+{
+    lines_gap(b, at, k);
+    memset(b->a + at, 0, (size_t)k * sizeof *b->a);
+    b->gs += k;
+    b->gl -= k;
+    b->n += k;
+}
+
+static void lines_remove(Buf *b, int at, int k)
+{
+    lines_gap(b, at, 0);
+    for (int i = 0; i < k; i++) {
+        Line *l = &b->a[b->gs + b->gl + i];
+        if (l->cap)
+            free(l->s);
+    }
+    b->gl += k;
+    b->n -= k;
+}
+
+static void line_room(Line *l, size_t need)
+{
+    if (need < l->len) /* the present text is kept even if the line gets shorter */
+        need = l->len;
+    if (need > LINE_MAX_LEN)
+        die("a line is too long");
+    if (l->cap >= need && l->cap)
+        return;
+    size_t cap = need + need / 2 + 16;
+    if (cap > LINE_MAX_LEN)
+        cap = LINE_MAX_LEN;
+    char *s = l->cap ? xrealloc(l->s, cap) : xmalloc(cap);
+    if (!l->cap && l->len)
+        memcpy(s, l->s, l->len);
+    l->s = s;
+    l->cap = (uint32_t)cap & 0xfffffffu;
+}
+
+static void line_set(Line *l, const char *s, size_t n, const char *t, size_t m)
+{
+    line_room(l, n + m);
+    if (n)
+        memcpy(l->s, s, n);
+    if (m)
+        memcpy(l->s + n, t, m);
+    l->len = (uint32_t)(n + m);
+}
+
+static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
+{
+    b->hlv = imin(b->hlv, p.y);
+    Line *l = ln(b, p.y);
+    const char *nl = n ? memchr(s, '\n', n) : NULL;
+    if (!nl) {
+        line_room(l, (size_t)l->len + n);
+        memmove(l->s + p.x + n, l->s + p.x, l->len - (size_t)p.x);
+        if (n)
+            memcpy(l->s + p.x, s, n);
+        l->len += (uint32_t)n;
+        return (Pos){p.y, p.x + (int)n};
+    }
+    int k = 0;
+    for (const char *q = nl; q; q = memchr(q + 1, '\n', n - (size_t)(q + 1 - s)))
+        k++;
+    lines_insert(b, p.y + 1, k);
+    l = ln(b, p.y);
+    const char *q = s + n;
+    while (q[-1] != '\n')
+        q--;
+    size_t lastn = (size_t)(s + n - q);
+    line_set(ln(b, p.y + k), q, lastn, l->s + p.x, l->len - (size_t)p.x);
+    size_t first = (size_t)(nl - s);
+    line_room(l, (size_t)p.x + first);
+    memcpy(l->s + p.x, s, first);
+    l->len = (uint32_t)((size_t)p.x + first);
+    const char *at = nl + 1;
+    for (int i = 1; i < k; i++) {
+        const char *e = memchr(at, '\n', n - (size_t)(at - s));
+        line_set(ln(b, p.y + i), at, (size_t)(e - at), NULL, 0);
+        at = e + 1;
+    }
+    return (Pos){p.y + k, (int)lastn};
+}
+
+static void raw_delete(Buf *b, Pos p, Pos e)
+{
+    b->hlv = imin(b->hlv, p.y);
+    Line *l = ln(b, p.y);
+    if (p.y == e.y) {
+        line_room(l, l->len);
+        memmove(l->s + p.x, l->s + e.x, l->len - (size_t)e.x);
+        l->len -= (uint32_t)(e.x - p.x);
+        return;
+    }
+    Line *m = ln(b, e.y);
+    size_t tail = m->len - (size_t)e.x;
+    line_room(l, (size_t)p.x + tail);
+    if (tail)
+        memcpy(l->s + p.x, m->s + e.x, tail);
+    l->len = (uint32_t)((size_t)p.x + tail);
+    lines_remove(b, p.y + 1, e.y - p.y);
+}
+
+static char *get_range(const Buf *b, Pos p, Pos e, size_t *len)
+{
+    size_t n = 0;
+    for (int y = p.y; y <= e.y; y++)
+        n += (size_t)((y == e.y ? e.x : (int)ln(b, y)->len) - (y == p.y ? p.x : 0)) + (y < e.y);
+    char *s = xmalloc(n + 1), *o = s;
+    for (int y = p.y; y <= e.y; y++) {
+        const Line *l = ln(b, y);
+        int from = y == p.y ? p.x : 0, to = y == e.y ? e.x : (int)l->len;
+        if (to > from)
+            memcpy(o, l->s + from, (size_t)(to - from));
+        o += to - from;
+        if (y < e.y)
+            *o++ = '\n';
+    }
+    *o = 0;
+    *len = n;
+    return s;
+}
+
+/* ---- 4 undo ----------------------------------------------------------- */
+
+#define UNDO_BYTES ((size_t)256 << 20)
+enum { JOIN_NONE, JOIN_TYPE, JOIN_BACK, JOIN_DEL };
+
+static bool is_dirty(const Buf *b) { return b->upos != b->saved || b->meta_dirty; }
+
+static void group_begin(Buf *b)
+{
+    if (b->gdepth++ == 0)
+        b->grp++;
+}
+
+static void group_end(Buf *b)
+{
+    b->gdepth--;
+    b->joinkind = JOIN_NONE;
+}
+
+static void undo_trim(Buf *b) /* forget the oldest changes */
+{
+    int k = b->nop / 4;
+    while (k < b->nop && k > 0 && b->op[k].grp == b->op[k - 1].grp)
+        k++;
+    if (k <= 0 || k >= b->nop)
+        return;
+    for (int i = 0; i < k; i++) {
+        b->opbytes -= b->op[i].cap;
+        free(b->op[i].s);
+    }
+    memmove(b->op, b->op + k, (size_t)(b->nop - k) * sizeof *b->op);
+    b->nop -= k;
+    b->upos -= k;
+    b->saved = b->saved >= k ? b->saved - k : -1;
+}
+
+/* takes ownership of s */
+static void undo_push(Buf *b, bool ins, Pos p, char *s, size_t n)
+{
+    if (b->saved > b->upos)
+        b->saved = -1;
+    while (b->nop > b->upos) {
+        b->nop--;
+        b->opbytes -= b->op[b->nop].cap;
+        free(b->op[b->nop].s);
+    }
+    if (b->opbytes + n > UNDO_BYTES && b->gdepth == 0)
+        undo_trim(b);
+    if (b->nop == b->opcap) {
+        b->opcap = b->opcap * 2 + 64;
+        b->op = xrealloc(b->op, (size_t)b->opcap * sizeof *b->op);
+    }
+    if (b->gdepth == 0)
+        b->grp++;
+    b->op[b->nop++] = (Op){s, n, n, p, b->c, b->grp, ins};
+    b->opbytes += n;
+    b->upos = b->nop;
+}
+
+static void op_room(Buf *b, Op *o, size_t n)
+{
+    if (o->len + n > o->cap) {
+        b->opbytes -= o->cap;
+        o->cap = (o->len + n) * 2 + 16;
+        o->s = xrealloc(o->s, o->cap);
+        b->opbytes += o->cap;
+    }
+}
+
+/* Consecutive typing or deleting becomes one step of undo. */
+static Op *joinable(Buf *b, int kind)
+{
+    if (kind == JOIN_NONE || b->joinkind != kind || b->gdepth || !b->nop || b->upos != b->nop)
+        return NULL;
+    return &b->op[b->nop - 1];
+}
+
+static Pos ed_insert(Buf *b, Pos p, const char *s, size_t n, int kind)
+{
+    if (!n)
+        return p;
+    Op *o = joinable(b, kind);
+    if (o && o->ins && o->p.y == p.y && o->p.x + (int)o->len == p.x && !memchr(s, '\n', n) &&
+        !memchr(o->s, '\n', o->len) && !(o->s[o->len - 1] == ' ' && s[0] != ' ')) {
+        op_room(b, o, n);
+        memcpy(o->s + o->len, s, n);
+        o->len += n;
+    } else {
+        undo_push(b, true, p, memcpy(xmalloc(n), s, n), n);
+    }
+    b->joinkind = kind;
+    return raw_insert(b, p, s, n);
+}
+
+static void ed_delete(Buf *b, Pos p, Pos e, int kind)
+{
+    if (pos_cmp(p, e) >= 0)
+        return;
+    size_t n;
+    char *s = get_range(b, p, e, &n);
+    Op *o = joinable(b, kind);
+    if (o && !o->ins && kind == JOIN_BACK && pos_cmp(o->p, e) == 0) {
+        op_room(b, o, n);
+        memmove(o->s + n, o->s, o->len);
+        memcpy(o->s, s, n);
+        o->len += n;
+        o->p = p;
+        free(s);
+    } else if (o && !o->ins && kind == JOIN_DEL && pos_cmp(o->p, p) == 0) {
+        op_room(b, o, n);
+        memcpy(o->s + o->len, s, n);
+        o->len += n;
+        free(s);
+    } else {
+        undo_push(b, false, p, s, n);
+    }
+    b->joinkind = kind;
+    raw_delete(b, p, e);
+}
+
+static Pos text_end(Pos p, const char *s, size_t n)
+{
+    for (const char *e = s + n, *q; n && (q = memchr(s, '\n', (size_t)(e - s))); s = q + 1) {
+        p.y++;
+        p.x = 0;
+        n = (size_t)(e - q - 1);
+    }
+    p.x += (int)n;
+    return p;
+}
+
+static bool do_undo(Buf *b)
+{
+    if (!b->upos)
+        return false;
+    uint32_t g = b->op[b->upos - 1].grp;
+    while (b->upos && b->op[b->upos - 1].grp == g) {
+        Op *o = &b->op[--b->upos];
+        if (o->ins)
+            raw_delete(b, o->p, text_end(o->p, o->s, o->len));
+        else
+            raw_insert(b, o->p, o->s, o->len);
+        b->c = o->before;
+    }
+    return true;
+}
+
+static bool do_redo(Buf *b)
+{
+    if (b->upos == b->nop)
+        return false;
+    uint32_t g = b->op[b->upos].grp;
+    while (b->upos < b->nop && b->op[b->upos].grp == g) {
+        Op *o = &b->op[b->upos++];
+        if (o->ins) {
+            b->c = raw_insert(b, o->p, o->s, o->len);
+        } else {
+            raw_delete(b, o->p, text_end(o->p, o->s, o->len));
+            b->c = o->p;
+        }
+    }
+    return true;
+}
+
+static void buf_free(Buf *b)
+{
+    if (!b)
+        return;
+    for (int i = 0; i < b->n; i++)
+        if (ln(b, i)->cap)
+            free(ln(b, i)->s);
+    for (int i = 0; i < b->nop; i++)
+        free(b->op[i].s);
+    free(b->op);
+    free(b->a);
+    free(b->blob);
+    free(b->path);
+    free(b);
+}
+
+/* ---- 5 colours -------------------------------------------------------- */
+
+enum {
+    A_TEXT, A_SEL, A_BORDER, A_TITLE, A_BAR, A_THUMB, A_NUM, A_CTRL,
+    H_COMMENT, H_STRING, H_NUMBER, H_KEYWORD, H_KEY, H_PRE,
+    A_MENU, A_MHOT, A_MSEL, A_MSELHOT, A_MOFF,
+    A_DLG, A_DLGHOT, A_FIELD, A_FSEL, A_BTN, A_BTNF, A_LIST, A_LDIR, A_LSEL,
+    A_STATUS, A_SHADOW, A_ERR, A_COUNT
+};
+
+enum { CM_NONE, CM_16, CM_256, CM_TRUE };
+
+enum {
+    BLACK, BLUE, GREEN, CYAN, RED, MAGENTA, BROWN, LGRAY,
+    DGRAY, LBLUE, LGREEN, LCYAN, LRED, LMAGENTA, YELLOW, WHITE,
+    INK, PANEL, MIST, SMOKE, SKY, LEAF, SAND, ROSE, LILAC, SLATE, /* dark theme */
+    PAPER, SILVER, TEXT, NAVY, FOREST, RUST, PLUM, STONE, PALE    /* light theme */
+};
+
+static const struct {
+    uint32_t rgb;
+    uint8_t  x256, ansi;
+} PAL[] = {
+    /* the VGA palette of MS-DOS */
+    {0x000000, 16, 0},   {0x0000aa, 19, 4},   {0x00aa00, 34, 2},   {0x00aaaa, 37, 6},
+    {0xaa0000, 124, 1},  {0xaa00aa, 127, 5},  {0xaa5500, 130, 3},  {0xaaaaaa, 248, 7},
+    {0x555555, 240, 8},  {0x5555ff, 63, 12},  {0x55ff55, 83, 10},  {0x55ffff, 87, 14},
+    {0xff5555, 203, 9},  {0xff55ff, 207, 13}, {0xffff55, 227, 11}, {0xffffff, 231, 15},
+    [INK] = {0x1c1c1c, 234, 0},    [PANEL] = {0x3a3a3a, 237, 4},  [MIST] = {0xd0d0d0, 252, 7},
+    [SMOKE] = {0x808080, 244, 8},  [SKY] = {0x87afff, 111, 12},   [LEAF] = {0x87d787, 114, 10},
+    [SAND] = {0xffd787, 222, 11},  [ROSE] = {0xff8787, 210, 9},   [LILAC] = {0xd7afff, 183, 13},
+    [SLATE] = {0x005f87, 24, 6},
+    [PAPER] = {0xf8f8f8, 255, 7},  [SILVER] = {0xd0d0d0, 252, 6}, [TEXT] = {0x262626, 235, 0},
+    [NAVY] = {0x0000af, 19, 4},    [FOREST] = {0x005f00, 22, 2},  [RUST] = {0xaf5f00, 130, 1},
+    [PLUM] = {0x870087, 90, 5},    [STONE] = {0x767676, 243, 8},  [PALE] = {0xafd7ff, 153, 6},
+};
+
+static const char *const THEME_NAME[] = {"blue", "dark", "light"};
+
+static const uint8_t THEME[3][A_COUNT][2] = {
+    { /* blue: MS-DOS Edit */
+        [A_TEXT] = {LGRAY, BLUE},      [A_SEL] = {BLUE, LGRAY},       [A_BORDER] = {LGRAY, BLUE},
+        [A_TITLE] = {BLUE, LGRAY},     [A_BAR] = {BLUE, LGRAY},       [A_THUMB] = {BLACK, LGRAY},
+        [A_NUM] = {CYAN, BLUE},        [A_CTRL] = {LRED, BLUE},       [H_COMMENT] = {CYAN, BLUE},
+        [H_STRING] = {LGREEN, BLUE},   [H_NUMBER] = {LMAGENTA, BLUE}, [H_KEYWORD] = {WHITE, BLUE},
+        [H_KEY] = {YELLOW, BLUE},      [H_PRE] = {LCYAN, BLUE},       [A_MENU] = {BLACK, LGRAY},
+        [A_MHOT] = {RED, LGRAY},       [A_MSEL] = {WHITE, BLACK},     [A_MSELHOT] = {YELLOW, BLACK},
+        [A_MOFF] = {DGRAY, LGRAY},     [A_DLG] = {BLACK, LGRAY},      [A_DLGHOT] = {RED, LGRAY},
+        [A_FIELD] = {WHITE, BLUE},     [A_FSEL] = {BLACK, CYAN},      [A_BTN] = {BLACK, LGRAY},
+        [A_BTNF] = {WHITE, BLACK},     [A_LIST] = {BLACK, LGRAY},     [A_LDIR] = {BLUE, LGRAY},
+        [A_LSEL] = {BLACK, CYAN},      [A_STATUS] = {BLACK, CYAN},    [A_SHADOW] = {DGRAY, BLACK},
+        [A_ERR] = {WHITE, RED},
+    },
+    { /* dark */
+        [A_TEXT] = {MIST, INK},        [A_SEL] = {WHITE, SLATE},      [A_BORDER] = {SMOKE, INK},
+        [A_TITLE] = {WHITE, PANEL},    [A_BAR] = {SMOKE, INK},        [A_THUMB] = {MIST, INK},
+        [A_NUM] = {SMOKE, INK},        [A_CTRL] = {ROSE, INK},        [H_COMMENT] = {SMOKE, INK},
+        [H_STRING] = {LEAF, INK},      [H_NUMBER] = {SAND, INK},      [H_KEYWORD] = {SKY, INK},
+        [H_KEY] = {LILAC, INK},        [H_PRE] = {ROSE, INK},         [A_MENU] = {MIST, PANEL},
+        [A_MHOT] = {SAND, PANEL},      [A_MSEL] = {WHITE, SLATE},     [A_MSELHOT] = {SAND, SLATE},
+        [A_MOFF] = {SMOKE, PANEL},     [A_DLG] = {MIST, PANEL},       [A_DLGHOT] = {SAND, PANEL},
+        [A_FIELD] = {WHITE, INK},      [A_FSEL] = {WHITE, SLATE},     [A_BTN] = {MIST, PANEL},
+        [A_BTNF] = {WHITE, SLATE},     [A_LIST] = {MIST, PANEL},      [A_LDIR] = {SKY, PANEL},
+        [A_LSEL] = {WHITE, SLATE},     [A_STATUS] = {MIST, PANEL},    [A_SHADOW] = {DGRAY, BLACK},
+        [A_ERR] = {WHITE, RED},
+    },
+    { /* light */
+        [A_TEXT] = {TEXT, PAPER},      [A_SEL] = {BLACK, PALE},       [A_BORDER] = {STONE, PAPER},
+        [A_TITLE] = {BLACK, SILVER},   [A_BAR] = {STONE, PAPER},      [A_THUMB] = {TEXT, PAPER},
+        [A_NUM] = {STONE, PAPER},      [A_CTRL] = {RED, PAPER},       [H_COMMENT] = {STONE, PAPER},
+        [H_STRING] = {FOREST, PAPER},  [H_NUMBER] = {PLUM, PAPER},    [H_KEYWORD] = {NAVY, PAPER},
+        [H_KEY] = {RUST, PAPER},       [H_PRE] = {PLUM, PAPER},       [A_MENU] = {BLACK, SILVER},
+        [A_MHOT] = {RED, SILVER},      [A_MSEL] = {WHITE, NAVY},      [A_MSELHOT] = {YELLOW, NAVY},
+        [A_MOFF] = {STONE, SILVER},    [A_DLG] = {BLACK, SILVER},     [A_DLGHOT] = {RED, SILVER},
+        [A_FIELD] = {BLACK, PAPER},    [A_FSEL] = {WHITE, NAVY},      [A_BTN] = {BLACK, SILVER},
+        [A_BTNF] = {WHITE, NAVY},      [A_LIST] = {BLACK, SILVER},    [A_LDIR] = {NAVY, SILVER},
+        [A_LSEL] = {WHITE, NAVY},      [A_STATUS] = {BLACK, SILVER},  [A_SHADOW] = {DGRAY, BLACK},
+        [A_ERR] = {WHITE, RED},
+    },
+};
+
+static struct {
+    int  theme, tab;
+    bool numbers, syntax, spaces, indent;
+} cfg = {0, 8, false, true, false, true};
+
+static int  color_mode = CM_256;
+static bool ascii_only, use_mouse = true;
+static char sgr[A_COUNT][48];
+
+static void colors_init(void)
+{
+    for (int i = 0; i < A_COUNT; i++) {
+        int f = THEME[cfg.theme][i][0], g = THEME[cfg.theme][i][1];
+        char *o = sgr[i];
+        size_t z = sizeof sgr[i];
+        if (color_mode == CM_TRUE) {
+            uint32_t a = PAL[f].rgb, b = PAL[g].rgb;
+            snprintf(o, z, "\x1b[38;2;%u;%u;%u;48;2;%u;%u;%um", a >> 16, a >> 8 & 255, a & 255, b >> 16,
+                     b >> 8 & 255, b & 255);
+        } else if (color_mode == CM_256) {
+            snprintf(o, z, "\x1b[38;5;%d;48;5;%dm", PAL[f].x256, PAL[g].x256);
+        } else if (color_mode == CM_16) {
+            int a = PAL[f].ansi, b = PAL[g].ansi & 7; /* bright backgrounds are not portable */
+            if (a == b)
+                a = b == 0 ? 8 : 0;
+            snprintf(o, z, "\x1b[%d;%dm", a < 8 ? 30 + a : 82 + a, 40 + b);
+        } else {
+            const char *m = "0";
+            switch (i) {
+            case A_SEL: case A_TITLE: case A_MENU: case A_MOFF: case A_STATUS: case A_FSEL:
+            case A_BTNF: case A_LSEL: case A_CTRL: m = "0;7"; break;
+            case A_MHOT: m = "0;4;7"; break;
+            case A_DLGHOT: case A_FIELD: m = "0;4"; break;
+            case A_MSEL: case H_KEYWORD: case A_LDIR: m = "0;1"; break;
+            case A_MSELHOT: m = "0;1;4"; break;
+            case A_ERR: m = "0;1;7"; break;
+            default: break;
+            }
+            snprintf(o, z, "\x1b[%sm", m);
+        }
+    }
+}
+
+/* ---- 6 screen --------------------------------------------------------- */
+
+typedef struct {
+    uint32_t ch, mark; /* character and one combining mark */
+    uint16_t at, w;    /* colour; width 1, 2 or 0 for the second half of a wide one */
+} Cell;
+
+static int    W = 80, H = 24;
+static Cell  *back, *front; /* wanted contents, contents of the terminal */
+static Str    out;
+static int    tty_in = 0, tty_out = 1;
+static struct termios tio_saved;
+static volatile sig_atomic_t tty_active, got_winch, got_hup;
+static bool   term_linux, in_tmux, in_screen;
+static int    curx = -1, cury; /* where the cursor should be, -1: hidden */
+static int    scroll_top, scroll_bot, scroll_by; /* hint for screen_flush */
+static bool   overwrite;
+
+static const char LEAVE[] = "\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[r\x1b[?7h\x1b[?25h\x1b[?1049l";
+
+static bool write_all(int fd, const char *s, size_t n)
+{
+    while (n) {
+        ssize_t r = write(fd, s, n);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN) {
+                struct pollfd p = {fd, POLLOUT, 0};
+                if (poll(&p, 1, 10000) > 0)
+                    continue;
+            }
+            return false;
+        }
+        s += r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+static void term_restore(void) /* async-signal-safe */
+{
+    if (!tty_active)
+        return;
+    tty_active = 0;
+    if (!term_linux)
+        write_all(tty_out, "\x1b[0 q", 5);
+    write_all(tty_out, LEAVE, sizeof LEAVE - 1);
+    tcsetattr(tty_in, TCSANOW, &tio_saved);
+}
+
+static void front_invalidate(void)
+{
+    for (int i = 0; i < W * H; i++)
+        front[i] = (Cell){UINT32_MAX, 0, 0, 1};
+}
+
+static void screen_size(void)
+{
+    struct winsize ws;
+    int w = 80, h = 24;
+    if (ioctl(tty_out, TIOCGWINSZ, &ws) == 0 && ws.ws_col && ws.ws_row) {
+        w = ws.ws_col;
+        h = ws.ws_row;
+    }
+    W = clamp(w, 1, 2000);
+    H = clamp(h, 1, 1000);
+    back = xrealloc(back, (size_t)(W * H) * sizeof *back);
+    front = xrealloc(front, (size_t)(W * H) * sizeof *front);
+    front_invalidate();
+    scroll_by = 0;
+    str_puts(&out, "\x1b[0m\x1b[2J");
+}
+
+static void term_start(void)
+{
+    if (tcgetattr(tty_in, &tio_saved) != 0)
+        die("cannot read the terminal settings");
+    struct termios t = tio_saved;
+    t.c_iflag &= (tcflag_t) ~(IXON | ICRNL | INLCR | IGNCR | ISTRIP | BRKINT);
+    t.c_oflag &= (tcflag_t)~OPOST;
+    t.c_lflag &= (tcflag_t) ~(ICANON | ECHO | IEXTEN | ISIG);
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(tty_in, TCSANOW, &t);
+    tty_active = 1;
+    /* alternate screen, no line wrap, normal cursor keys, bracketed paste */
+    str_puts(&out, "\x1b[?1049h\x1b[?7l\x1b[?1l\x1b[?2004h");
+    if (use_mouse)
+        str_puts(&out, "\x1b[?1002h\x1b[?1006h");
+    screen_size();
+}
+
+static void put(int x, int y, uint32_t c, int at)
+{
+    if (x < 0 || y < 0 || x >= W || y >= H)
+        return;
+    Cell *p = &back[y * W + x];
+    if (p->w == 0 && x > 0 && p[-1].w == 2) /* do not leave half of a wide character */
+        p[-1].ch = ' ', p[-1].w = 1;
+    if (p->w == 2 && x + 1 < W)
+        p[1].ch = ' ', p[1].w = 1;
+    *p = (Cell){c, 0, (uint16_t)at, 1};
+}
+
+static void put_wide(int x, int y, uint32_t c, int at)
+{
+    if (x < 0 || x + 1 >= W || y < 0 || y >= H) {
+        put(x, y, '>', at);
+        return;
+    }
+    put(x, y, c, at);
+    put(x + 1, y, ' ', at);
+    back[y * W + x].w = 2;
+    back[y * W + x + 1].w = 0;
+}
+
+static void fill(int x, int y, int w, int h, uint32_t c, int at)
+{
+    for (int j = y; j < y + h; j++)
+        for (int i = x; i < x + w; i++)
+            put(i, j, c, at);
+}
+
+/* one character of text; returns its width */
+static int put_char(int x, int y, uint32_t c, int at, int ctrl_at)
+{
+    int w = cwidth(c);
+    if (c < 32 || c == 127) {
+        put(x, y, c == 127 ? '?' : c + 64, ctrl_at);
+        return 1;
+    }
+    if ((c >= 0x80 && c < 0xa0) || (c & ~0xffu) == BAD || (ascii_only && c > 126)) {
+        put(x, y, '?', ctrl_at);
+        if (w == 2)
+            put(x + 1, y, ' ', at);
+        return imax(w, 1);
+    }
+    if (w == 2)
+        put_wide(x, y, c, at);
+    else if (w == 1)
+        put(x, y, c, at);
+    return w;
+}
+
+static int put_str(int x, int y, const char *s, int at, int max)
+{
+    int n = (int)strlen(s), w = 0;
+    for (int i = 0; i < n;) {
+        uint32_t c;
+        i += dec(s + i, n - i, &c);
+        int cw = cwidth(c);
+        if (w + cw > max)
+            break;
+        w += put_char(x + w, y, c, at, at);
+    }
+    return w;
+}
+
+static int str_width(const char *s)
+{
+    int n = (int)strlen(s), w = 0;
+    for (int i = 0; i < n;) {
+        uint32_t c;
+        i += dec(s + i, n - i, &c);
+        w += cwidth(c);
+    }
+    return w;
+}
+
+/* a name cut from the left to fit: "...end/of/path" */
+static int put_path(int x, int y, const char *s, int at, int max)
+{
+    int w = str_width(s), n = (int)strlen(s), i = 0;
+    if (w > max && max > 3) {
+        while (w > max - 3 && i < n) {
+            uint32_t c;
+            i += dec(s + i, n - i, &c);
+            w -= cwidth(c);
+        }
+        put_str(x, y, "...", at, 3);
+        return 3 + put_str(x + 3, y, s + i, at, max - 3);
+    }
+    return put_str(x, y, s, at, max);
+}
+
+static void out_fmt(const char *f, int a, int b)
+{
+    char t[40];
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+    snprintf(t, sizeof t, f, a, b);
+#pragma GCC diagnostic pop
+    str_puts(&out, t);
+}
+
+static bool cell_eq(const Cell *a, const Cell *b)
+{
+    return a->ch == b->ch && a->at == b->at && a->w == b->w && a->mark == b->mark;
+}
+
+/* Let the terminal scroll the text area itself: one short sequence instead of
+ * sending every line again. */
+static void screen_scroll(void)
+{
+    int t = scroll_top, e = scroll_bot, d = scroll_by, h = e - t + 1;
+    scroll_by = 0;
+    if (!d || abs(d) > h / 2 || t < 0 || e >= H)
+        return;
+    str_puts(&out, "\x1b[0m");
+    out_fmt("\x1b[%d;%dr", t + 1, e + 1);
+    out_fmt("\x1b[%d;1H", (d > 0 ? e : t) + 1, 0);
+    for (int i = 0; i < abs(d); i++)
+        str_puts(&out, d > 0 ? "\n" : "\x1bM");
+    str_puts(&out, "\x1b[r");
+    size_t keep = (size_t)((h - abs(d)) * W) * sizeof *front;
+    if (d > 0)
+        memmove(front + t * W, front + (t + d) * W, keep);
+    else
+        memmove(front + (t - d) * W, front + t * W, keep);
+    int from = d > 0 ? e - d + 1 : t;
+    for (int i = from * W; i < (from + abs(d)) * W; i++)
+        front[i] = (Cell){UINT32_MAX, 0, 0, 1};
+}
+
+static void screen_flush(void)
+{
+    static int shown_x = -2, shown_y = -2, shown_shape = -1;
+    size_t start = out.n;
+    str_puts(&out, "\x1b[?25l");
+    size_t head = out.n;
+    screen_scroll();
+    int at = -1, px = -1, py = -1;
+    for (int y = 0; y < H; y++) {
+        Cell *b = back + y * W, *f = front + y * W;
+        if (!memcmp(b, f, (size_t)W * sizeof *b))
+            continue;
+        bool whole = false; /* rows with wide characters are sent as a whole */
+        for (int x = 0; x < W && !whole; x++)
+            whole = b[x].w != 1 || f[x].w != 1;
+        for (int x = 0; x < W; x++) {
+            if (b[x].w == 0 || (!whole && cell_eq(&b[x], &f[x])))
+                continue;
+            if (py != y || px != x) {
+                if (py == y && px >= 0 && x > px && x - px < 4 && !whole) {
+                    /* sending the few cells between is shorter than moving */
+                    bool same = true;
+                    for (int i = px; i < x; i++)
+                        same = same && b[i].at == at && b[i].ch < 127 && !b[i].mark;
+                    if (same)
+                        for (int i = px; i < x; i++)
+                            str_add(&out, (char[]){(char)b[i].ch}, 1);
+                    else
+                        out_fmt("\x1b[%dC", x - px, 0);
+                } else {
+                    out_fmt("\x1b[%d;%dH", y + 1, x + 1);
+                }
+            }
+            if (at != b[x].at) {
+                at = b[x].at;
+                str_puts(&out, sgr[at]);
+            }
+            char u[8];
+            int l = enc(b[x].ch, u);
+            str_add(&out, u, (size_t)l);
+            if (b[x].mark) {
+                l = enc(b[x].mark, u);
+                str_add(&out, u, (size_t)l);
+            }
+            py = y;
+            px = x + b[x].w;
+            if (b[x].mark || b[x].w == 2) /* terminals disagree about widths */
+                px = -1;
+        }
+        memcpy(f, b, (size_t)W * sizeof *b);
+    }
+    int shape = overwrite ? 3 : 0;
+    bool moved = out.n != head;
+    if (!moved)
+        out.n = start;
+    if (!term_linux && shape != shown_shape)
+        out_fmt("\x1b[%d q", shape, 0);
+    if (moved || curx != shown_x || cury != shown_y) {
+        if (curx >= 0) {
+            out_fmt("\x1b[%d;%dH", cury + 1, curx + 1);
+            str_puts(&out, "\x1b[?25h");
+        } else {
+            str_puts(&out, "\x1b[?25l");
+        }
+    }
+    shown_x = curx;
+    shown_y = cury;
+    shown_shape = shape;
+    if (out.n && !write_all(tty_out, out.s, out.n))
+        got_hup = 1;
+    out.n = 0;
+}
+
+/* ---- 7 input ---------------------------------------------------------- */
+
+enum {
+    K_NONE = 0x200000, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_DEL,
+    K_BTAB, K_ENTER, K_ESC, K_BS, K_MOUSE, K_PASTE, K_PASTE_END, K_RESIZE,
+    K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7, K_F8, K_F9, K_F10, K_F11, K_F12, K_F13
+};
+enum { SHIFT = 1, ALT = 2, CTRL = 4 };
+enum { M_DOWN, M_DRAG, M_UP, M_WHEELUP, M_WHEELDOWN };
+#define CT(c) ((c) & 31)
+
+typedef struct {
+    int key, mod;
+    int m, mx, my, clicks; /* mouse */
+} Ev;
+
+static unsigned char ib[65536];
+static int      ipos, iend;
+static Str      paste; /* text of the last K_PASTE */
+static sigset_t wait_mask;
+
+static int tilde_key(int n)
+{
+    static const int K[] = {
+        [1] = K_HOME, [2] = K_INS,  [3] = K_DEL,  [4] = K_END,  [5] = K_PGUP, [6] = K_PGDN, [7] = K_HOME,
+        [8] = K_END,  [11] = K_F1,  [12] = K_F2,  [13] = K_F3,  [14] = K_F4,  [15] = K_F5,  [17] = K_F6,
+        [18] = K_F7,  [19] = K_F8,  [20] = K_F9,  [21] = K_F10, [23] = K_F11, [24] = K_F12, [25] = K_F13,
+    };
+    if (n == 200)
+        return K_PASTE;
+    if (n == 201)
+        return K_PASTE_END;
+    return n > 0 && n < LEN(K) && K[n] ? K[n] : K_NONE;
+}
+
+static int letter_key(int c)
+{
+    switch (c) {
+    case 'A': return K_UP;
+    case 'B': return K_DOWN;
+    case 'C': return K_RIGHT;
+    case 'D': return K_LEFT;
+    case 'H': return K_HOME;
+    case 'F': return K_END;
+    case 'Z': return K_BTAB;
+    case 'P': return K_F1;
+    case 'Q': return K_F2;
+    case 'R': return K_F3;
+    case 'S': return K_F4;
+    case 'M': return K_ENTER;
+    default: return K_NONE;
+    }
+}
+
+static int decode_csi(const unsigned char *b, int n, bool flush, Ev *e)
+{
+    int i = 2, par[4] = {0}, np = 0;
+    if (i < n && b[i] == '[') { /* Linux console F1-F5: ESC [ [ A */
+        if (n < 4)
+            return flush ? n : 0;
+        e->key = b[3] >= 'A' && b[3] <= 'E' ? K_F1 + (b[3] - 'A') : K_NONE;
+        return 4;
+    }
+    bool mouse = i < n && b[i] == '<';
+    if (mouse)
+        i++;
+    for (; i < n && b[i] >= 0x30 && b[i] <= 0x3f; i++) {
+        if (b[i] == ';')
+            np = imin(np + 1, 3);
+        else if (b[i] <= '9' && par[np] < 100000)
+            par[np] = par[np] * 10 + (b[i] - '0');
+    }
+    if (i >= n)
+        return flush || i > 64 ? i : 0;
+    int f = b[i++];
+    if (mouse) {
+        if (f != 'M' && f != 'm')
+            return i;
+        int btn = par[0];
+        e->mod = (btn & 4 ? SHIFT : 0) | (btn & 8 ? ALT : 0) | (btn & 16 ? CTRL : 0);
+        e->mx = par[1] - 1;
+        e->my = par[2] - 1;
+        if (btn & 64)
+            e->m = (btn & 3) == 0 ? M_WHEELUP : (btn & 3) == 1 ? M_WHEELDOWN : -1;
+        else if ((btn & 3) != 0)
+            return i; /* only the left button */
+        else
+            e->m = f == 'm' ? M_UP : btn & 32 ? M_DRAG : M_DOWN;
+        if (e->m >= 0)
+            e->key = K_MOUSE;
+        return i;
+    }
+    if (np)
+        e->mod = par[1] > 1 ? (par[1] - 1) & 7 : 0;
+    if (f == '~') {
+        e->key = tilde_key(par[0]);
+    } else if (f == '$' || f == '^' || f == '@') { /* rxvt */
+        e->key = tilde_key(par[0]);
+        e->mod = f == '$' ? SHIFT : f == '^' ? CTRL : SHIFT | CTRL;
+    } else if (f >= 'a' && f <= 'd') { /* rxvt: Shift and an arrow */
+        e->key = letter_key(f - 32);
+        e->mod = SHIFT;
+    } else {
+        while (f < 0x40 && i < n)
+            f = b[i++];
+        e->key = letter_key(f);
+    }
+    return i;
+}
+
+/* Returns the number of bytes used, 0 if more are needed. */
+static int decode(const unsigned char *b, int n, bool flush, Ev *e)
+{
+    *e = (Ev){.key = K_NONE};
+    int c = b[0];
+    if (c == 27) {
+        if (n == 1) {
+            if (!flush)
+                return 0;
+            e->key = K_ESC;
+            return 1;
+        }
+        if (b[1] == '[') {
+            if (n == 2 && !flush)
+                return 0;
+            return n == 2 ? 2 : decode_csi(b, n, flush, e);
+        }
+        if (b[1] == 'O') {
+            if (n == 2) {
+                if (!flush)
+                    return 0;
+                e->key = 'o';
+                e->mod = ALT;
+                return 2;
+            }
+            e->key = letter_key(b[2]);
+            if (b[2] == 'C' || b[2] == 'D') /* PuTTY: Ctrl and an arrow */
+                e->mod = CTRL;
+            if (b[2] >= 'a' && b[2] <= 'd') {
+                e->key = letter_key(b[2] - 32);
+                e->mod = CTRL;
+            }
+            return 3;
+        }
+        if (b[1] == 127 || b[1] == 8) {
+            e->key = K_BS;
+            e->mod = ALT;
+            return 2;
+        }
+        if (b[1] >= 32 && b[1] < 127) {
+            e->key = tolower(b[1]);
+            e->mod = ALT;
+            return 2;
+        }
+        e->key = K_ESC;
+        return 1;
+    }
+    if (c == '\r' || c == '\n') {
+        e->key = K_ENTER;
+        return 1;
+    }
+    if (c == 127 || c == 8) {
+        e->key = K_BS;
+        return 1;
+    }
+    if (c < 128) {
+        e->key = c;
+        return 1;
+    }
+    uint32_t cp;
+    int l = dec((const char *)b, n, &cp);
+    if ((cp & ~0xffu) == BAD) {
+        int need = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 ? 2 : 1;
+        if (n < need && !flush)
+            return 0;
+        return 1;
+    }
+    e->key = (int)cp;
+    return l;
+}
+
+static void hangup(void) __attribute__((noreturn));
+
+/* Waits for input: 1 data, 0 timeout, -1 signal. */
+static int input_wait(int ms)
+{
+    if (got_hup)
+        hangup();
+    if (ipos) {
+        memmove(ib, ib + ipos, (size_t)(iend - ipos));
+        iend -= ipos;
+        ipos = 0;
+    }
+    if (iend == (int)sizeof ib)
+        return 1;
+    struct pollfd p = {tty_in, POLLIN, 0};
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000};
+    int r = ppoll(&p, 1, ms < 0 ? NULL : &ts, &wait_mask);
+    if (got_hup)
+        hangup();
+    if (r < 0)
+        return -1;
+    if (r == 0)
+        return 0;
+    ssize_t k = read(tty_in, ib + iend, sizeof ib - (size_t)iend);
+    if (k < 0 && (errno == EINTR || errno == EAGAIN))
+        return -1;
+    if (k <= 0)
+        hangup();
+    iend += (int)k;
+    return 1;
+}
+
+static void read_paste(void)
+{
+    static const char END[] = "\x1b[201~";
+    paste.n = 0;
+    for (;;) {
+        size_t from = paste.n > 5 ? paste.n - 5 : 0;
+        int got = iend - ipos;
+        str_add(&paste, (char *)ib + ipos, (size_t)got);
+        ipos = iend;
+        char *q = paste.n ? memmem(paste.s + from, paste.n - from, END, 6) : NULL;
+        if (q) {
+            ipos = iend - (int)(paste.s + paste.n - (q + 6)); /* keep what follows */
+            paste.n = (size_t)(q - paste.s);
+            return;
+        }
+        int r;
+        while ((r = input_wait(3000)) < 0)
+            ;
+        if (r == 0)
+            return;
+    }
+}
+
+static bool input_pending(void) { return ipos < iend; }
+
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void get_event(Ev *e)
+{
+    static int64_t last_ms;
+    static int lx = -1, ly = -1, clicks;
+    bool flush = false;
+    for (;;) {
+        if (got_winch) {
+            got_winch = 0;
+            screen_size();
+            *e = (Ev){.key = K_RESIZE};
+            return;
+        }
+        if (input_pending()) {
+            int n = decode(ib + ipos, iend - ipos, flush, e);
+            flush = false;
+            if (n) {
+                ipos += n;
+                if (e->key == K_PASTE)
+                    read_paste();
+                if (e->key == K_MOUSE && e->m == M_DOWN) {
+                    int64_t t = now_ms();
+                    clicks = t - last_ms < 400 && e->mx == lx && e->my == ly ? clicks % 3 + 1 : 1;
+                    last_ms = t;
+                    lx = e->mx;
+                    ly = e->my;
+                    e->clicks = clicks;
+                }
+                if (e->key == K_NONE || e->key == K_PASTE_END)
+                    continue;
+                return;
+            }
+            flush = input_wait(100) == 0; /* a lone Esc, or the rest is on its way */
+        } else {
+            input_wait(-1);
+        }
+    }
+}
+
+/* ---- 8 syntax colours ------------------------------------------------- */
+
+enum {
+    F_HASH = 1,   /* # starts a comment only at the start of a word */
+    F_PRE = 2,    /* # starts a preprocessor line */
+    F_KEYS = 4,   /* key: value or key = value */
+    F_JSON = 8,   /* "key": value */
+    F_TRIPLE = 16, /* """ strings over many lines */
+    F_TICK = 32,  /* ` strings over many lines */
+    F_DOLLAR = 64, /* $variables */
+    F_XML = 128, F_MD = 256, F_DIFF = 512, F_ICASE = 1024, F_NOESC = 2048
+};
+
+struct Lang {
+    const char *name, *files; /* ".ext" or a whole file name, or "!" and an interpreter */
+    const char *lc, *lc2, *bo, *bc, *quotes;
+    unsigned    flags;
+    const char *words;
+};
+
+#define C_WORDS " if else for while do switch case default break continue return goto sizeof struct union enum " \
+    "typedef static const extern inline void int char short long float double signed unsigned bool true false " \
+    "class public private protected virtual new delete this template typename namespace using try catch throw " \
+    "auto nullptr NULL override final import package interface extends implements null instanceof abstract " \
+    "volatile register restrict operator friend constexpr string var foreach in is as async await get set "
+
+static const Lang LANGS[] = {
+    {"C", ".c .h .cc .cpp .cxx .hpp .hh .ino .java .cs .kt .swift .scala .glsl", "//", NULL, "/*", "*/", "\"'",
+     F_PRE, C_WORDS},
+    {"JavaScript", ".js .mjs .cjs .ts .jsx .tsx !node", "//", NULL, "/*", "*/", "\"'`", F_TICK,
+     " if else for while do switch case default break continue return function var let const new delete this "
+     "class extends super import export from as async await yield try catch finally throw typeof instanceof in "
+     "of void null undefined true false static get set interface type enum implements readonly private public "},
+    {"Go", ".go", "//", NULL, "/*", "*/", "\"'`", F_TICK,
+     " break case chan const continue default defer else fallthrough for func go goto if import interface map "
+     "package range return select struct switch type var nil true false iota string int int64 int32 uint byte "
+     "rune bool error float64 any make len cap append "},
+    {"Rust", ".rs", "//", NULL, "/*", "*/", "\"'", 0,
+     " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match "
+     "mod move mut pub ref return self Self static struct super trait true type unsafe use where while i32 "
+     "i64 u8 u32 u64 usize bool str String Option Result Some None Ok Err Vec Box "},
+    {"PHP", ".php !php", "//", "#", "/*", "*/", "\"'", F_DOLLAR | F_HASH,
+     " if else elseif for foreach while do switch case default break continue return function class new echo "
+     "public private protected static const extends implements interface namespace use try catch throw null "
+     "true false array isset empty require include require_once include_once as fn match "},
+    {"Python", ".py .pyw !python", "#", NULL, NULL, NULL, "\"'", F_TRIPLE,
+     " and as assert async await break class continue def del elif else except False finally for from global if "
+     "import in is lambda None nonlocal not or pass raise return True try while with yield match case self "},
+    {"Shell", ".sh .bash .zsh .ksh .bashrc .profile .bash_profile .bash_aliases .zshrc PKGBUILD !sh !bash !zsh "
+              "!dash !ksh", "#", NULL, NULL, NULL, "\"'`", F_HASH | F_DOLLAR,
+     " if then else elif fi for while until do done case esac in function return exit break continue local "
+     "export readonly declare unset shift set source eval exec trap alias echo printf read test cd "},
+    {"Perl", ".pl .pm !perl", "#", NULL, NULL, NULL, "\"'", F_HASH | F_DOLLAR,
+     " if elsif else unless for foreach while until do sub my our local return use package require last next "
+     "print die warn eval and or not eq ne lt gt "},
+    {"Ruby", ".rb Gemfile Rakefile Vagrantfile !ruby", "#", NULL, NULL, NULL, "\"'", F_HASH,
+     " if elsif else unless for while until do end def class module return yield begin rescue ensure raise nil "
+     "true false self and or not in then case when require require_relative puts attr_accessor "},
+    {"Lua", ".lua !lua", "--", NULL, "--[[", "]]", "\"'", 0,
+     " and break do else elseif end false for function goto if in local nil not or repeat return then true "
+     "until while "},
+    {"SQL", ".sql", "--", NULL, "/*", "*/", "'\"", F_ICASE | F_NOESC,
+     " select from where and or not null insert into values update set delete create table index view drop "
+     "alter add column primary key foreign references join left right inner outer on group by order having "
+     "limit offset union all distinct as in is like between exists case when then else end begin commit "
+     "rollback transaction default unique int integer text varchar char boolean date timestamp numeric if "
+     "grant revoke to function returns trigger asc desc count sum min max avg "},
+    {"JSON", ".json .jsonc .webmanifest", "//", NULL, "/*", "*/", "\"", F_JSON, " true false null "},
+    {"YAML", ".yml .yaml", "#", NULL, NULL, NULL, "\"'", F_HASH | F_KEYS, " true false null yes no on off "},
+    {"Makefile", ".mk Makefile makefile GNUmakefile", "#", NULL, NULL, NULL, "\"'", F_HASH | F_DOLLAR | F_KEYS,
+     " ifeq ifneq ifdef ifndef else endif include define endef export "},
+    {"Dockerfile", ".dockerfile Dockerfile Containerfile", "#", NULL, NULL, NULL, "\"'", F_HASH | F_DOLLAR,
+     " FROM AS RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL "
+     "HEALTHCHECK SHELL "},
+    {"CSS", ".css .scss .less", NULL, NULL, "/*", "*/", "\"'", F_KEYS, " important media import "},
+    {"XML", ".html .htm .xml .svg .xhtml .vue .plist .xsl .csproj", NULL, NULL, "<!--", "-->", "\"'", F_XML, ""},
+    {"Markdown", ".md .markdown", NULL, NULL, "<!--", "-->", "`", F_MD, ""},
+    {"Diff", ".diff .patch", NULL, NULL, NULL, NULL, "", F_DIFF, ""},
+    {"Config", ".conf .cfg .ini .toml .env .properties .service .socket .timer .mount .target .desktop .cnf .rules "
+               ".repo .list .network .netdev .gitconfig .gitignore .dockerignore .editorconfig .inputrc .vimrc "
+               "fstab hosts passwd group crontab sshd_config ssh_config sudoers exports resolv.conf .env.example "
+               "config environment nginx.conf", "#", ";", NULL, NULL, "\"'", F_HASH | F_KEYS,
+     " true false yes no on off "},
+};
+
+#define HL_MAX 20000 /* longer lines stay plain */
+enum { ST_NONE, ST_COMMENT, ST_DQ3, ST_SQ3, ST_TICK };
+
+static bool name_listed(const char *list, const char *name)
+{
+    size_t n = strlen(name);
+    for (const char *p = list; n && (p = strstr(p, name)); p++)
+        if ((p == list || p[-1] == ' ') && (p[n] == ' ' || !p[n]))
+            return true;
+    return false;
+}
+
+static const Lang *lang_find(const Buf *b)
+{
+    if (b->path) {
+        const char *name = base_name(b->path), *ext = strrchr(name, '.');
+        for (int i = 0; i < LEN(LANGS); i++)
+            if (name_listed(LANGS[i].files, name) || (ext && name_listed(LANGS[i].files, ext)))
+                return &LANGS[i];
+    }
+    const Line *l = ln(b, 0);
+    if (l->len > 2 && l->s[0] == '#' && l->s[1] == '!') { /* #!/usr/bin/env python3 */
+        char t[128], *word = NULL, *save = NULL;
+        int n = imin((int)l->len - 2, (int)sizeof t - 1);
+        memcpy(t, l->s + 2, (size_t)n);
+        t[n] = 0;
+        for (char *w = strtok_r(t, " \t", &save); w; w = strtok_r(NULL, " \t", &save)) {
+            word = w;
+            if (strcmp(base_name(w), "env") && w[0] != '-')
+                break;
+        }
+        if (word) {
+            char k[64];
+            snprintf(k, sizeof k, "!%s", base_name(word));
+            k[strcspn(k, "0123456789.")] = 0;
+            for (int i = 0; i < LEN(LANGS); i++)
+                if (name_listed(LANGS[i].files, k))
+                    return &LANGS[i];
+        }
+    }
+    if (l->len > 5 && !memcmp(l->s, "<?xml", 5))
+        for (int i = 0; i < LEN(LANGS); i++)
+            if (LANGS[i].flags & F_XML)
+                return &LANGS[i];
+    return NULL;
+}
+
+static bool starts(const char *s, int n, int i, const char *t)
+{
+    int k = t ? (int)strlen(t) : 0;
+    return k && k <= n - i && !memcmp(s + i, t, (size_t)k);
+}
+
+static int find_str(const char *s, int n, int i, const char *t)
+{
+    const char *q = i < n ? memmem(s + i, (size_t)(n - i), t, strlen(t)) : NULL;
+    return q ? (int)(q - s) : -1;
+}
+
+static void paint(uint8_t *at, int a, int b, int c)
+{
+    if (at && b > a)
+        memset(at + a, c, (size_t)(b - a));
+}
+
+static bool is_keyword(const Lang *L, const char *s, int n)
+{
+    char t[40];
+    if (n > 30)
+        return false;
+    t[0] = ' ';
+    for (int i = 0; i < n; i++)
+        t[i + 1] = (char)(L->flags & F_ICASE ? tolower((unsigned char)s[i]) : s[i]);
+    t[n + 1] = ' ';
+    t[n + 2] = 0;
+    return strstr(L->words, t) != NULL;
+}
+
+/* Colours one line into at[] (if not NULL); returns the state at its end. */
+static int hl_line(const Lang *L, const char *s, int n, int st, uint8_t *at)
+{
+    paint(at, 0, n, A_TEXT);
+    if (n > HL_MAX)
+        return ST_NONE;
+    int i = 0;
+    unsigned fl = L->flags;
+    if (st) {
+        const char *e = st == ST_COMMENT ? L->bc : st == ST_DQ3 ? "\"\"\"" : st == ST_SQ3 ? "'''" : "`";
+        int color = st == ST_COMMENT ? H_COMMENT : H_STRING, q = find_str(s, n, 0, e);
+        if (q < 0) {
+            paint(at, 0, n, color);
+            return st;
+        }
+        i = q + (int)strlen(e);
+        paint(at, 0, i, color);
+    } else {
+        int k = 0;
+        while (k < n && (s[k] == ' ' || s[k] == '\t'))
+            k++;
+        if ((fl & F_PRE) && k < n && s[k] == '#') {
+            int e = k + 1;
+            while (e < n && (s[e] == ' ' || isalpha((unsigned char)s[e])) && !(s[e] == ' ' && e > k + 1 && s[e - 1] != ' '))
+                e++;
+            paint(at, k, e, H_PRE);
+            i = e;
+            while (e < n && s[e] == ' ')
+                e++;
+            if (e < n && s[e] == '<' && find_str(s, e, k, "include") >= 0) {
+                int q = find_str(s, n, e, ">");
+                i = q < 0 ? n : q + 1;
+                paint(at, e, i, H_STRING);
+            }
+        } else if (fl & F_DIFF) {
+            int c = starts(s, n, 0, "@@") ? H_PRE
+                    : starts(s, n, 0, "+++") || starts(s, n, 0, "---") || starts(s, n, 0, "diff ") ? H_KEYWORD
+                    : n && s[0] == '+' ? H_STRING : n && s[0] == '-' ? A_CTRL : A_TEXT;
+            paint(at, 0, n, c);
+            return ST_NONE;
+        } else if (fl & F_MD) {
+            if (k < n && s[k] == '#') {
+                paint(at, 0, n, H_KEYWORD);
+                return ST_NONE;
+            }
+            if (k + 1 < n && strchr("-*+>", s[k]) && s[k + 1] == ' ')
+                paint(at, k, k + 1, H_KEY);
+        } else if (fl & F_KEYS) {
+            if (k < n && s[k] == '[' && !(fl & F_DOLLAR)) {
+                int e = find_str(s, n, k, "]");
+                if (e > 0 && !strcmp(L->name, "Config")) {
+                    paint(at, k, e + 1, H_PRE);
+                    i = e + 1;
+                }
+            } else {
+                while (k + 1 < n && s[k] == '-' && s[k + 1] == ' ')
+                    k += 2;
+                int e = k;
+                while (e < n && !strchr(":=#;\"'{}(", s[e]) && s[e])
+                    e++;
+                if (e > k && e < n && (s[e] == '=' || (s[e] == ':' && (e + 1 == n || strchr(" \t=", s[e + 1]) || (fl & F_DOLLAR))))) {
+                    paint(at, k, e, H_KEY);
+                    i = e + 1;
+                }
+            }
+        }
+    }
+    bool tag = false;
+    while (i < n) {
+        char c = s[i];
+        if (L->bo && starts(s, n, i, L->bo)) {
+            int e = find_str(s, n, i + (int)strlen(L->bo), L->bc);
+            if (e < 0) {
+                paint(at, i, n, H_COMMENT);
+                return ST_COMMENT;
+            }
+            e += (int)strlen(L->bc);
+            paint(at, i, e, H_COMMENT);
+            i = e;
+            continue;
+        }
+        if ((starts(s, n, i, L->lc) || starts(s, n, i, L->lc2)) &&
+            !((fl & F_HASH) && (c == '#' || c == ';') && i > 0 && s[i - 1] != ' ' && s[i - 1] != '\t')) {
+            paint(at, i, n, H_COMMENT);
+            return ST_NONE;
+        }
+        if (fl & F_XML) {
+            if (c == '<') {
+                int e = i + 1;
+                while (e < n && (is_word(s[e]) || strchr("/?!:-", s[e])) && s[e])
+                    e++;
+                paint(at, i, e, H_KEYWORD);
+                tag = true;
+                i = e;
+                continue;
+            }
+            if (c == '>') {
+                paint(at, i, i + 1, H_KEYWORD);
+                tag = false;
+                i++;
+                continue;
+            }
+            if (c == '&') {
+                int e = find_str(s, n, i, ";");
+                if (e > 0 && e - i < 12) {
+                    paint(at, i, e + 1, H_NUMBER);
+                    i = e + 1;
+                    continue;
+                }
+            }
+            if (tag && is_word(c)) {
+                int e = i;
+                while (e < n && (is_word(s[e]) || s[e] == '-' || s[e] == ':'))
+                    e++;
+                paint(at, i, e, H_KEY);
+                i = e;
+                continue;
+            }
+            if (!tag) {
+                i++;
+                continue;
+            }
+        }
+        if (c && strchr(L->quotes, c) && !((fl & F_KEYS) && i > 0 && is_word(s[i - 1]))) {
+            if ((fl & F_TRIPLE) && i + 2 < n && s[i + 1] == c && s[i + 2] == c) {
+                const char *t = c == '"' ? "\"\"\"" : "'''";
+                int e = find_str(s, n, i + 3, t);
+                if (e < 0) {
+                    paint(at, i, n, H_STRING);
+                    return c == '"' ? ST_DQ3 : ST_SQ3;
+                }
+                paint(at, i, e + 3, H_STRING);
+                i = e + 3;
+                continue;
+            }
+            int e = i + 1;
+            while (e < n && s[e] != c)
+                e += s[e] == '\\' && !(fl & F_NOESC) ? 2 : 1;
+            if (e >= n) {
+                if (c == '`' && (fl & F_TICK)) {
+                    paint(at, i, n, H_STRING);
+                    return ST_TICK;
+                }
+                if (c == '"')
+                    paint(at, i, n, H_STRING);
+                i = c == '"' ? n : i + 1; /* a lone ' is an apostrophe */
+                continue;
+            }
+            e++;
+            int color = H_STRING;
+            if (fl & F_JSON) {
+                int k = e;
+                while (k < n && (s[k] == ' ' || s[k] == '\t'))
+                    k++;
+                if (k < n && s[k] == ':')
+                    color = H_KEY;
+            }
+            paint(at, i, e, color);
+            i = e;
+            continue;
+        }
+        if (c == '$' && (fl & F_DOLLAR) && i + 1 < n) {
+            int e = i + 1;
+            if (s[e] == '{' || (s[e] == '(' && (fl & F_KEYS))) {
+                int q = find_str(s, n, e, s[e] == '{' ? "}" : ")");
+                e = q < 0 ? n : q + 1;
+            } else if (is_word(s[e])) {
+                while (e < n && is_word(s[e]))
+                    e++;
+            } else if (strchr("@#?$!*<^", s[e]) && s[e]) {
+                e++;
+            }
+            paint(at, i, e, H_KEY);
+            i = e;
+            continue;
+        }
+        if (is_word(c)) {
+            int e = i;
+            bool num = isdigit((unsigned char)c);
+            while (e < n && (is_word(s[e]) || (num && s[e] == '.')))
+                e++;
+            if (at && !(fl & F_MD))
+                paint(at, i, e, num ? H_NUMBER : is_keyword(L, s + i, e - i) ? H_KEYWORD : A_TEXT);
+            i = e;
+            continue;
+        }
+        i++;
+    }
+    return ST_NONE;
+}
+
+static bool lang_states(const Lang *L) { return L->bo || (L->flags & (F_TRIPLE | F_TICK)); }
+
+/* ---- 9 files ---------------------------------------------------------- */
+
+#define MAXBUF 32
+static Buf *bufs[MAXBUF];
+static int  nbuf, curbuf;
+
+static Buf *cur(void) { return bufs[curbuf]; }
+
+static Buf *buf_new(void)
+{
+    Buf *b = xcalloc(1, sizeof *b);
+    b->want = -1;
+    b->follow = true;
+    b->spaces = cfg.spaces;
+    b->step = 4;
+    lines_insert(b, 0, 1);
+    return b;
+}
+
+static void buf_stat(Buf *b, const struct stat *st)
+{
+    b->exists = true;
+    b->dev = st->st_dev;
+    b->ino = st->st_ino;
+    b->size = st->st_size;
+    b->mtime = st->st_mtim;
+}
+
+/* Reads a descriptor to its end. */
+static bool read_all(int fd, size_t guess, char **res, size_t *len)
+{
+    size_t n = 0, cap = guess + 4096;
+    char *s = malloc(cap);
+    while (s) {
+        ssize_t r = read(fd, s + n, cap - n);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+            break;
+        if (r == 0) {
+            *res = s;
+            *len = n;
+            return true;
+        }
+        n += (size_t)r;
+        if (n == cap) {
+            char *t = realloc(s, cap *= 2);
+            if (!t)
+                break;
+            s = t;
+        }
+    }
+    int e = s ? errno : ENOMEM;
+    free(s);
+    errno = e;
+    return false;
+}
+
+static void detect_indent(Buf *b)
+{
+    int tabs = 0, spaces = 0, step = 0;
+    for (int i = 0; i < b->n && i < 2000; i++) {
+        const Line *l = ln(b, i);
+        int k = 0;
+        while (k < (int)l->len && l->s[k] == ' ')
+            k++;
+        if (l->len && l->s[0] == '\t')
+            tabs++;
+        else if (k >= 2 && k < (int)l->len && l->s[k] != '*') {
+            spaces++;
+            if (k <= 8 && (!step || k < step))
+                step = k;
+        }
+    }
+    if (tabs || spaces)
+        b->spaces = spaces > tabs;
+    else if (b->lang && (!strcmp(b->lang->name, "Python") || !strcmp(b->lang->name, "YAML")))
+        b->spaces = true;
+    if (b->lang && !strcmp(b->lang->name, "Makefile"))
+        b->spaces = false;
+    if (step)
+        b->step = step;
+    else if (b->lang && !strcmp(b->lang->name, "YAML"))
+        b->step = 2;
+}
+
+/* Splits data into lines; takes ownership of it. */
+static bool buf_fill(Buf *b, char *s, size_t n)
+{
+    /* Text without any valid UTF-8 letters but with other bytes is Latin-1. */
+    size_t bad = 0, multi = 0;
+    for (size_t i = 0; i < n;) {
+        uint64_t v;
+        if (n - i >= 8 && (memcpy(&v, s + i, 8), !(v & 0x8080808080808080ull))) {
+            i += 8;
+            continue;
+        }
+        uint32_t c;
+        int l = dec(s + i, (int)(n - i > 8 ? 8 : n - i), &c);
+        bad += (c & ~0xffu) == BAD;
+        multi += l > 1;
+        i += (size_t)l;
+    }
+    if (bad && !multi) {
+        char *t = xmalloc(n + bad);
+        size_t o = 0;
+        for (size_t i = 0; i < n; i++)
+            o += (size_t)enc((unsigned char)s[i], t + o);
+        free(s);
+        s = t;
+        n = o;
+        b->latin1 = true;
+    }
+    size_t lines = 1, crlf = 0, longest = 0;
+    for (const char *p = s, *e = s + n, *q; p < e && (q = memchr(p, '\n', (size_t)(e - p))); p = q + 1) {
+        lines++;
+        crlf += q > s && q[-1] == '\r';
+    }
+    if (lines > INT_MAX / 4) {
+        free(s);
+        errno = EFBIG;
+        return false;
+    }
+    b->crlf = lines > 1 && crlf == lines - 1;
+    lines_insert(b, 0, (int)lines - 1);
+    const char *p = s, *e = s + n;
+    for (int i = 0; i < b->n; i++) {
+        const char *q = p < e ? memchr(p, '\n', (size_t)(e - p)) : NULL;
+        size_t len = (size_t)((q ? q : e) - p);
+        if (len > longest)
+            longest = len;
+        if (q && b->crlf)
+            len--;
+        Line *l = ln(b, i);
+        l->s = s + (p - s);
+        l->len = (uint32_t)len;
+        p = q ? q + 1 : e;
+    }
+    b->blob = s;
+    if (longest >= LINE_MAX_LEN) {
+        errno = EFBIG;
+        return false;
+    }
+    return true;
+}
+
+/* NULL and errno on failure.  A missing file gives an empty buffer. */
+static Buf *buf_load(const char *path)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0 && errno != ENOENT)
+        return NULL;
+    Buf *b = buf_new();
+    b->path = xstrdup(path);
+    if (fd >= 0) {
+        char *s = NULL;
+        size_t n = 0;
+        bool ok = fstat(fd, &st) == 0;
+        if (ok && !S_ISREG(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+            errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+            ok = false;
+        }
+        ok = ok && read_all(fd, S_ISREG(st.st_mode) ? (size_t)st.st_size : 0, &s, &n);
+        int e = errno;
+        close(fd);
+        errno = e;
+        if (!ok || !buf_fill(b, s, n)) {
+            e = errno;
+            buf_free(b);
+            errno = e;
+            return NULL;
+        }
+        buf_stat(b, &st);
+        b->readonly = access(path, W_OK) != 0;
+    }
+    b->lang = lang_find(b);
+    detect_indent(b);
+    return b;
+}
+
+static bool buf_write(const Buf *b, int fd)
+{
+    static char o[65536];
+    size_t n = 0;
+    for (int i = 0; i < b->n; i++) {
+        const Line *l = ln(b, i);
+        size_t k = 0;
+        while (k < l->len) {
+            if (n + 8 > sizeof o) {
+                if (!write_all(fd, o, n))
+                    return false;
+                n = 0;
+            }
+            if (b->latin1) {
+                uint32_t c;
+                k += (size_t)dec(l->s + k, (int)(l->len - k), &c);
+                o[n++] = (char)(c & 0xff); /* the caller has checked the range */
+            } else {
+                size_t m = l->len - k;
+                if (m > sizeof o - n)
+                    m = sizeof o - n;
+                memcpy(o + n, l->s + k, m);
+                n += m;
+                k += m;
+            }
+        }
+        if (n + 8 > sizeof o) {
+            if (!write_all(fd, o, n))
+                return false;
+            n = 0;
+        }
+        if (i < b->n - 1) {
+            if (b->crlf)
+                o[n++] = '\r';
+            o[n++] = '\n';
+        }
+    }
+    return write_all(fd, o, n);
+}
+
+static bool fits_latin1(const Buf *b)
+{
+    for (int i = 0; i < b->n; i++) {
+        const Line *l = ln(b, i);
+        for (uint32_t k = 0; k < l->len; k++)
+            if ((unsigned char)l->s[k] >= 0xc4) /* U+0100 and up */
+                return false;
+    }
+    return true;
+}
+
+static bool copy_xattrs(const char *from, int fd)
+{
+    ssize_t n = listxattr(from, NULL, 0);
+    if (n <= 0)
+        return n == 0 || errno == ENOTSUP;
+    char *names = xmalloc((size_t)n), *val = NULL;
+    bool ok = (n = listxattr(from, names, (size_t)n)) >= 0;
+    for (char *p = names; ok && p < names + n; p += strlen(p) + 1) {
+        ssize_t k = getxattr(from, p, NULL, 0);
+        ok = k >= 0;
+        if (!ok)
+            break;
+        val = xrealloc(val, (size_t)k);
+        k = getxattr(from, p, val, (size_t)k);
+        ok = k >= 0 && fsetxattr(fd, p, val, (size_t)k, 0) == 0;
+    }
+    free(val);
+    free(names);
+    return ok;
+}
+
+/* Writes a new file next to the old one and renames it over, so that a full
+ * disk or a lost connection never leaves half a file.  Returns 1 done, 0 not
+ * possible here (write in place instead), -1 failed with errno. */
+static int save_rename(const Buf *b, const char *real, const struct stat *st)
+{
+    if (st->st_nlink != 1)
+        return 0;
+    const char *name = base_name(real);
+    size_t cap = strlen(real) + 32;
+    char *tmp = xmalloc(cap);
+    snprintf(tmp, cap, "%.*s.%.200s.XXXXXX", (int)(name - real), real, name);
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) {
+        free(tmp);
+        return 0;
+    }
+    struct stat t;
+    int res = 0, e = 0;
+    if (fstat(fd, &t) == 0 &&
+        ((t.st_uid == st->st_uid && t.st_gid == st->st_gid) || fchown(fd, st->st_uid, st->st_gid) == 0) &&
+        fchmod(fd, st->st_mode & 07777) == 0 && copy_xattrs(real, fd)) {
+        res = buf_write(b, fd) && fsync(fd) == 0 && rename(tmp, real) == 0 ? 1 : -1;
+        e = errno;
+    }
+    close(fd);
+    if (res != 1)
+        unlink(tmp);
+    free(tmp);
+    errno = e;
+    return res;
+}
+
+static bool buf_save(Buf *b, const char *path)
+{
+    struct stat st;
+    bool existed = stat(path, &st) == 0;
+    if (existed && !S_ISREG(st.st_mode)) {
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        return false;
+    }
+    if (existed && access(path, W_OK) != 0)
+        return false;
+    int r = 0;
+    char *real = existed ? realpath(path, NULL) : NULL;
+    if (real)
+        r = save_rename(b, real, &st);
+    int e = errno;
+    free(real);
+    errno = e;
+    if (r < 0)
+        return false;
+    if (r == 0) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+        if (fd < 0)
+            return false;
+        bool ok = buf_write(b, fd);
+        off_t end = ok ? lseek(fd, 0, SEEK_CUR) : 0;
+        ok = ok && ftruncate(fd, end) == 0 && (fsync(fd) == 0 || errno == EINVAL);
+        e = errno;
+        if (close(fd) != 0 && ok) {
+            ok = false;
+            e = errno;
+        }
+        if (!ok && !existed)
+            unlink(path);
+        errno = e;
+        if (!ok)
+            return false;
+    }
+    if (stat(path, &st) == 0)
+        buf_stat(b, &st);
+    return true;
+}
+
+/* The connection was lost or the program is being stopped: keep unsaved work
+ * in NAME.save. */
+static int rescue(char *where, size_t cap)
+{
+    int count = 0;
+    for (int i = 0; i < nbuf; i++) {
+        Buf *b = bufs[i];
+        if (!is_dirty(b))
+            continue;
+        const char *home = getenv("HOME");
+        char p[PATH_MAX];
+        int fd = -1;
+        for (int k = 0; k < 200 && fd < 0; k++) {
+            char num[16] = "";
+            if (k % 100)
+                snprintf(num, sizeof num, ".%d", k % 100);
+            if (b->path && k < 100)
+                snprintf(p, sizeof p, "%s.save%s", b->path, num);
+            else /* untitled, or the directory cannot be written to */
+                snprintf(p, sizeof p, "%s/%s.save%s", home ? home : "/tmp", b->path ? base_name(b->path) : "dcedit",
+                         num);
+            fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0 && errno != EEXIST && k < 100)
+                k = 99;
+        }
+        if (fd < 0)
+            continue;
+        if (b->latin1 && !fits_latin1(b))
+            b->latin1 = false;
+        if (buf_write(b, fd)) {
+            fsync(fd);
+            count++;
+            snprintf(where, cap, "%s", p);
+        }
+        close(fd);
+    }
+    return count;
+}
+
+static void hangup(void)
+{
+    char p[PATH_MAX] = "";
+    int n = rescue(p, sizeof p);
+    term_restore();
+    if (n)
+        fprintf(stderr, "dcedit: unsaved changes were kept in %s%s\n", p, n > 1 ? " and other .save files" : "");
+    _exit(1);
+}
+
+static void die(const char *why)
+{
+    static bool again;
+    char p[PATH_MAX] = "";
+    int n = 0;
+    if (!again) {
+        again = true;
+        n = rescue(p, sizeof p);
+    }
+    term_restore();
+    fprintf(stderr, "dcedit: %s\n", why);
+    if (n)
+        fprintf(stderr, "dcedit: unsaved changes were kept in %s\n", p);
+    _exit(1);
+}
+
+/* settings: ~/.config/dcedit/config */
+static bool config_path(char *p, size_t cap, bool make)
+{
+    const char *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
+    char d[PATH_MAX - 32];
+    if (x && *x)
+        snprintf(d, sizeof d, "%s", x);
+    else if (h && *h)
+        snprintf(d, sizeof d, "%s/.config", h);
+    else
+        return false;
+    if (make)
+        mkdir(d, 0700);
+    snprintf(p, cap, "%s/dcedit", d);
+    if (make)
+        mkdir(p, 0700);
+    snprintf(p, cap, "%s/dcedit/config", d);
+    return true;
+}
+
+static int theme_find(const char *s)
+{
+    for (int i = 0; i < LEN(THEME_NAME); i++)
+        if (!strcmp(s, THEME_NAME[i]))
+            return i;
+    return -1;
+}
+
+static void config_load(void)
+{
+    char p[PATH_MAX], l[256], k[64], v[64];
+    FILE *f = config_path(p, sizeof p, false) ? fopen(p, "re") : NULL;
+    if (!f)
+        return;
+    while (fgets(l, sizeof l, f)) {
+        if (l[0] == '#' || sscanf(l, " %63[a-z] = %63s", k, v) != 2)
+            continue;
+        bool on = !strcmp(v, "on");
+        if (!strcmp(k, "theme"))
+            cfg.theme = imax(theme_find(v), 0);
+        else if (!strcmp(k, "tab"))
+            cfg.tab = clamp(atoi(v), 1, 16);
+        else if (!strcmp(k, "numbers"))
+            cfg.numbers = on;
+        else if (!strcmp(k, "syntax"))
+            cfg.syntax = on;
+        else if (!strcmp(k, "spaces"))
+            cfg.spaces = on;
+        else if (!strcmp(k, "indent"))
+            cfg.indent = on;
+    }
+    fclose(f);
+}
+
+static void config_save(void)
+{
+    char p[PATH_MAX];
+    FILE *f = config_path(p, sizeof p, true) ? fopen(p, "we") : NULL;
+    if (!f)
+        return;
+    fprintf(f, "# dcedit settings, written by the Options and View menus\n"
+               "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\n",
+            THEME_NAME[cfg.theme], cfg.tab, cfg.numbers ? "on" : "off", cfg.syntax ? "on" : "off",
+            cfg.spaces ? "on" : "off", cfg.indent ? "on" : "off");
+    fclose(f);
+}
+
+/* ---- 10 drawing ------------------------------------------------------- */
+
+static char message[256];
+static bool message_bad;
+
+static void say(bool bad, const char *f, ...) __attribute__((format(printf, 2, 3)));
+static void say(bool bad, const char *f, ...)
+{
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(message, sizeof message, f, ap);
+    va_end(ap);
+    message_bad = bad;
+}
+
+static uint32_t glyph(uint32_t u, uint32_t a) { return ascii_only ? a : u; }
+
+static int gutter(const Buf *b)
+{
+    int w = 0;
+    if (cfg.numbers)
+        for (int n = imax(b->n, 999); n; n /= 10)
+            w++;
+    return w ? w + 1 : 0;
+}
+
+static int text_x(const Buf *b) { return 1 + gutter(b); }
+static int text_w(const Buf *b) { return imax(W - 2 - gutter(b), 1); }
+static int text_h(void) { return imax(H - 4, 1); }
+
+static int advance(uint32_t c, int v) { return c == '\t' ? v + cfg.tab - v % cfg.tab : v + cwidth(c); }
+
+static int x_to_col(const Line *l, int x)
+{
+    int v = 0;
+    for (int i = 0; i < x && i < (int)l->len;) {
+        uint32_t c;
+        i += dec(l->s + i, (int)l->len - i, &c);
+        v = advance(c, v);
+    }
+    return v;
+}
+
+static int col_to_x(const Line *l, int col)
+{
+    int v = 0, i = 0, n = (int)l->len;
+    while (i < n) {
+        uint32_t c;
+        dec(l->s + i, n - i, &c);
+        v = advance(c, v);
+        if (v > col)
+            break;
+        i = next_char(l->s, n, i);
+    }
+    return i;
+}
+
+static bool has_sel(const Buf *b) { return b->sel && pos_cmp(b->an, b->c) != 0; }
+
+static void sel_range(const Buf *b, Pos *s, Pos *e)
+{
+    bool fwd = pos_cmp(b->an, b->c) < 0;
+    *s = fwd ? b->an : b->c;
+    *e = fwd ? b->c : b->an;
+}
+
+static const char *title_of(const Buf *b) { return b->path ? b->path : "Untitled"; }
+
+static void scroll_to_cursor(Buf *b)
+{
+    int h = text_h(), w = text_w(b);
+    if (b->follow) {
+        if (b->c.y < b->top)
+            b->top = b->top - b->c.y > h ? b->c.y - h / 2 : b->c.y;
+        else if (b->c.y >= b->top + h)
+            b->top = b->c.y - b->top > 2 * h ? b->c.y - h / 2 : b->c.y - h + 1;
+        int v = x_to_col(ln(b, b->c.y), b->c.x);
+        if (v < b->left)
+            b->left = v < w ? 0 : v - w / 3;
+        else if (v >= b->left + w)
+            b->left = v - w * 2 / 3;
+    }
+    b->top = clamp(b->top, 0, b->n - 1);
+}
+
+static void draw_line(const Buf *b, int y, int row)
+{
+    static uint8_t at[HL_MAX + 1];
+    const Line *l = ln(b, y);
+    int n = (int)l->len, x0 = text_x(b), w = text_w(b), v = 0;
+    bool hl = cfg.syntax && b->lang && n <= HL_MAX && color_mode != CM_NONE;
+    if (hl)
+        hl_line(b->lang, l->s, n, y ? ln(b, y - 1)->st : 0, at);
+    int s0 = -1, s1 = -1;
+    if (has_sel(b)) {
+        Pos s, e;
+        sel_range(b, &s, &e);
+        if (y >= s.y && y <= e.y) {
+            s0 = y == s.y ? s.x : 0;
+            s1 = y == e.y ? e.x : INT_MAX;
+        }
+    }
+    for (int i = 0; i < n && v < b->left + w;) {
+        uint32_t c;
+        int l1 = dec(l->s + i, n - i, &c), v2 = advance(c, v);
+        bool sel = i >= s0 && i < s1;
+        int a = sel ? A_SEL : hl ? at[i] : A_TEXT;
+        if (v2 == v) { /* combining mark */
+            int x = x0 + v - 1 - b->left;
+            bool show = c >= 0x300 && !(c >= 0x200b && c <= 0x2064) && (c & ~15u) != 0xfe00 && c != 0xfeff;
+            if (show && !ascii_only && v > b->left && x < W && back[row * W + x].w == 1 && !back[row * W + x].mark)
+                back[row * W + x].mark = c;
+        } else if (c == '\t' || v < b->left || v2 > b->left + w) {
+            for (int k = imax(v, b->left); k < imin(v2, b->left + w); k++)
+                put(x0 + k - b->left, row, ' ', a);
+        } else {
+            put_char(x0 + v - b->left, row, c, a, sel ? A_SEL : A_CTRL);
+        }
+        v = v2;
+        i += l1;
+    }
+    if (s1 == INT_MAX && v >= b->left && v < b->left + w) /* the line break is selected too */
+        put(x0 + v - b->left, row, ' ', A_SEL);
+}
+
+static int thumb_pos(int track, int pos, int max) { return max <= 0 ? 0 : (int)((int64_t)clamp(pos, 0, max) * (track - 1) / max); }
+
+static void draw_status(const Buf *b, const char *hint)
+{
+    int at = message[0] && message_bad && !hint ? A_ERR : A_STATUS;
+    fill(0, H - 1, W, 1, ' ', at);
+    char r[128];
+    const Line *l = ln(b, b->c.y);
+    snprintf(r, sizeof r, "%s%s%s  %s  Line:%d  Col:%d ", b->latin1 ? "Latin-1  " : "", b->crlf ? "CRLF  " : "",
+             b->mark ? "MARK" : "", overwrite ? "OVR" : "INS", b->c.y + 1, x_to_col(l, b->c.x) + 1);
+    int rw = (int)strlen(r), max = W - rw - 3;
+    if (max < 24) {
+        snprintf(r, sizeof r, "%d:%d ", b->c.y + 1, x_to_col(l, b->c.x) + 1);
+        rw = (int)strlen(r);
+        max = W - rw - 3;
+    }
+    put_str(1, H - 1, hint ? hint : message[0] ? message : "F1=Help  Esc=Menu  ^S=Save  ^F=Find  ^Q=Exit", at, imax(max, 0));
+    put(W - rw - 2, H - 1, glyph(0x2502, '|'), at);
+    put_str(W - rw, H - 1, r, at, rw);
+}
+
+static const char *const MENU_TITLE[] = {"&File", "&Edit", "&Search", "&View", "&Options", "&Help"};
+
+static int menu_x(int m)
+{
+    int x = 1;
+    for (int i = 0; i < m; i++)
+        x += (int)strlen(MENU_TITLE[i]) + 1;
+    return x;
+}
+
+/* text with an & before its hot letter */
+static int put_hot(int x, int y, const char *s, int at, int hot)
+{
+    int w = 0, n = (int)strlen(s);
+    for (int i = 0; i < n;) {
+        uint32_t c;
+        bool h = s[i] == '&' && i + 1 < n;
+        i += h;
+        i += dec(s + i, n - i, &c);
+        w += put_char(x + w, y, c, h ? hot : at, at);
+    }
+    return w;
+}
+
+static int hot_letter(const char *s)
+{
+    const char *p = s ? strchr(s, '&') : NULL;
+    return p ? tolower((unsigned char)p[1]) : 0;
+}
+
+static void draw_all(int menu, const char *hint)
+{
+    static const Buf *last;
+    static int last_top, last_h;
+    Buf *b = cur();
+    scroll_to_cursor(b);
+    int h = text_h(), x0 = text_x(b), w = text_w(b), g = x0 - 1;
+    for (int i = 0; i < W * H; i++)
+        back[i] = (Cell){' ', 0, A_TEXT, 1};
+
+    if (cfg.syntax && b->lang && lang_states(b->lang))
+        for (int end = imin(b->top + h, b->n); b->hlv < end; b->hlv++) {
+            Line *l = ln(b, b->hlv);
+            l->st = (uint32_t)hl_line(b->lang, l->s, (int)l->len, b->hlv ? ln(b, b->hlv - 1)->st : 0, NULL) & 15u;
+        }
+
+    fill(0, 0, W, 1, ' ', A_MENU);
+    for (int i = 0; i < LEN(MENU_TITLE); i++) {
+        int x = menu_x(i);
+        bool on = i == menu;
+        if (on)
+            fill(x, 0, (int)strlen(MENU_TITLE[i]) + 1, 1, ' ', A_MSEL);
+        put_hot(x + 1, 0, MENU_TITLE[i], on ? A_MSEL : A_MENU, on ? A_MSELHOT : A_MHOT);
+    }
+
+    uint32_t hz = glyph(0x2500, '-'), vt = glyph(0x2502, '|');
+    fill(0, 1, W, 1, hz, A_BORDER);
+    put(0, 1, glyph(0x250c, '+'), A_BORDER);
+    put(W - 1, 1, glyph(0x2510, '+'), A_BORDER);
+    char t[PATH_MAX + 64];
+    snprintf(t, sizeof t, "%s%s%s", title_of(b), is_dirty(b) ? " *" : "", b->readonly ? " [read only]" : "");
+    int tw = imin(str_width(t), W - 8);
+    if (tw > 0) {
+        int x = (W - tw) / 2;
+        put(x - 1, 1, ' ', A_TITLE);
+        put(x + tw, 1, ' ', A_TITLE);
+        put_path(x, 1, t, A_TITLE, tw);
+    }
+    if (nbuf > 1) {
+        snprintf(t, sizeof t, " %d/%d ", curbuf + 1, nbuf);
+        put_str(W - 2 - (int)strlen(t), 1, t, A_BORDER, 12);
+    }
+
+    for (int r = 0; r < h; r++) {
+        int y = b->top + r;
+        put(0, 2 + r, vt, A_BORDER);
+        if (y >= b->n)
+            continue;
+        if (g) {
+            snprintf(t, sizeof t, "%*d", (g - 1) & 15, y + 1);
+            put_str(1, 2 + r, t, A_NUM, g);
+        }
+        draw_line(b, y, 2 + r);
+    }
+
+    uint32_t shade = glyph(0x2591, ':'), block = glyph(0x2588, '#');
+    if (h >= 4) {
+        fill(W - 1, 2, 1, h, shade, A_BAR);
+        put(W - 1, 2, glyph(0x2191, '^'), A_BAR);
+        put(W - 1, 1 + h, glyph(0x2193, 'v'), A_BAR);
+        put(W - 1, 3 + thumb_pos(h - 2, b->top, b->n - h), block, A_THUMB);
+    }
+    put(0, H - 2, glyph(0x2514, '+'), A_BORDER);
+    put(W - 1, H - 2, glyph(0x2518, '+'), A_BORDER);
+    if (W > 12) {
+        fill(1, H - 2, W - 2, 1, shade, A_BAR);
+        put(1, H - 2, glyph(0x2190, '<'), A_BAR);
+        put(W - 2, H - 2, glyph(0x2192, '>'), A_BAR);
+        put(2 + thumb_pos(W - 4, b->left, imax(256, b->left + w)), H - 2, block, A_THUMB);
+    }
+    draw_status(b, hint);
+
+    int cx = x_to_col(ln(b, b->c.y), b->c.x) - b->left, cy = b->c.y - b->top;
+    curx = -1;
+    if (cx >= 0 && cx < w && cy >= 0 && cy < h && menu < 0) {
+        curx = x0 + cx;
+        cury = 2 + cy;
+    }
+    if (last == b && last_h == H) {
+        scroll_top = 2;
+        scroll_bot = 1 + h;
+        scroll_by += b->top - last_top;
+    } else {
+        scroll_by = 0;
+    }
+    last = b;
+    last_top = b->top;
+    last_h = H;
+}
+
+static void shadow(int x, int y, int w, int h)
+{
+    for (int j = y + 1; j <= y + h; j++)
+        for (int i = j == y + h ? x + 2 : x + w; i < x + w + 2; i++)
+            if (i >= 0 && i < W && j >= 0 && j < H - 1) /* keep the status line readable */
+                back[j * W + i].at = A_SHADOW;
+}
+
+static void draw_box(int x, int y, int w, int h, int at, const char *title)
+{
+    uint32_t hz = glyph(0x2500, '-'), vt = glyph(0x2502, '|');
+    fill(x, y, w, h, ' ', at);
+    fill(x, y, w, 1, hz, at);
+    fill(x, y + h - 1, w, 1, hz, at);
+    fill(x, y, 1, h, vt, at);
+    fill(x + w - 1, y, 1, h, vt, at);
+    put(x, y, glyph(0x250c, '+'), at);
+    put(x + w - 1, y, glyph(0x2510, '+'), at);
+    put(x, y + h - 1, glyph(0x2514, '+'), at);
+    put(x + w - 1, y + h - 1, glyph(0x2518, '+'), at);
+    shadow(x, y, w, h);
+    if (title) {
+        int tw = imin(str_width(title), w - 4);
+        int tx = x + (w - tw) / 2;
+        put(tx - 1, y, ' ', at);
+        put(tx + tw, y, ' ', at);
+        put_str(tx, y, title, at, tw);
+    }
+}
+
+/* ---- 11 dialogs ------------------------------------------------------- */
+
+typedef struct {
+    char s[PATH_MAX];
+    int  n, cur, off;
+    bool all; /* everything is selected: typing replaces it */
+} Field;
+
+static void field_set(Field *f, const char *s)
+{
+    snprintf(f->s, sizeof f->s, "%s", s);
+    f->n = f->cur = (int)strlen(f->s);
+    f->off = 0;
+    f->all = f->n > 0;
+}
+
+static void field_insert(Field *f, const char *s, int n)
+{
+    if (f->all)
+        f->n = f->cur = 0;
+    f->all = false;
+    if (f->n + n >= (int)sizeof f->s)
+        return;
+    memmove(f->s + f->cur + n, f->s + f->cur, (size_t)(f->n - f->cur));
+    memcpy(f->s + f->cur, s, (size_t)n);
+    f->n += n;
+    f->cur += n;
+    f->s[f->n] = 0;
+}
+
+static void field_erase(Field *f, int a, int b)
+{
+    memmove(f->s + a, f->s + b, (size_t)(f->n - b));
+    f->n -= b - a;
+    f->cur = a;
+    f->s[f->n] = 0;
+}
+
+static Str clip; /* the editor's own clipboard */
+
+/* returns true if the key was used */
+static bool field_key(Field *f, const Ev *e)
+{
+    if (e->mod & ALT)
+        return false;
+    bool was_all = f->all;
+    if (e->key != K_RESIZE && e->key != K_MOUSE)
+        f->all = false;
+    switch (e->key) {
+    case K_LEFT: f->cur = was_all ? 0 : prev_char(f->s, f->cur); return true;
+    case K_RIGHT: f->cur = was_all ? f->n : next_char(f->s, f->n, f->cur); return true;
+    case K_HOME: f->cur = 0; return true;
+    case K_END: f->cur = f->n; return true;
+    case K_BS:
+        if (was_all)
+            field_erase(f, 0, f->n);
+        else if (f->cur)
+            field_erase(f, prev_char(f->s, f->cur), f->cur);
+        return true;
+    case K_DEL:
+        if (was_all)
+            field_erase(f, 0, f->n);
+        else if (f->cur < f->n)
+            field_erase(f, f->cur, next_char(f->s, f->n, f->cur));
+        return true;
+    case CT('a'): f->all = f->n > 0; return true;
+    case CT('v'):
+    case K_PASTE: {
+        const Str *p = e->key == K_PASTE ? &paste : &clip;
+        int n = 0;
+        while (n < (int)p->n && n < 1000 && (unsigned char)p->s[n] >= 32)
+            n++;
+        f->all = was_all;
+        if (n)
+            field_insert(f, p->s, n);
+        return true;
+    }
+    default: break;
+    }
+    if (e->key >= 32 && e->key < K_NONE) {
+        char u[4];
+        int n = enc((uint32_t)e->key, u);
+        f->all = was_all;
+        field_insert(f, u, n);
+        return true;
+    }
+    f->all = was_all;
+    return false;
+}
+
+static void field_draw(Field *f, int x, int y, int w, bool focus)
+{
+    if (f->off > f->cur)
+        f->off = f->cur;
+    int cx;
+    for (;;) { /* scroll so that the cursor fits */
+        cx = 0;
+        for (int i = f->off; i < f->cur;) {
+            uint32_t c;
+            i += dec(f->s + i, f->n - i, &c);
+            cx += cwidth(c);
+        }
+        if (cx < w)
+            break;
+        f->off = next_char(f->s, f->n, f->off);
+    }
+    fill(x, y, w, 1, ' ', A_FIELD);
+    put_str(x, y, f->s + f->off, focus && f->all ? A_FSEL : A_FIELD, w);
+    if (focus) {
+        curx = x + cx < W ? x + cx : -1;
+        cury = y;
+    }
+}
+
+static int button_draw(int x, int y, const char *label, bool focus)
+{
+    int at = focus ? A_BTNF : A_BTN;
+    int w = put_str(x, y, focus ? "> " : "< ", at, 2);
+    w += put_hot(x + w, y, label, at, focus ? A_BTNF : A_DLGHOT);
+    return w + put_str(x + w, y, focus ? " <" : " >", at, 2);
+}
+
+static int button_width(const char *label) { return (int)strlen(label) + 4 - (strchr(label, '&') != NULL); }
+
+enum { I_LABEL, I_FIELD, I_CHECK, I_BUTTON };
+
+typedef struct {
+    int         type, x, y, w;
+    const char *label;
+    Field      *field;
+    bool       *check;
+    int         ret;
+} Item;
+
+/* Runs a dialog and returns the ret of the chosen button, or -1.  Enter
+ * chooses the focused button, or the first one from any other item. */
+static int run_form(const char *title, int w, int h, Item *it, int n, int focus, bool low)
+{
+    Ev e;
+    bool letters = true;
+    int def = -1;
+    for (int i = n - 1; i >= 0; i--) {
+        letters = letters && it[i].type != I_FIELD;
+        if (it[i].type == I_BUTTON)
+            def = i;
+    }
+    for (;;) {
+        int x = imax((W - w) / 2, 0), y = low ? imax(H - h - 2, 0) : imax((H - h) / 2, 0);
+        if (!input_pending()) {
+            draw_all(-1, NULL);
+            curx = -1;
+            draw_box(x, y, w, h, A_DLG, title);
+            for (int i = 0; i < n; i++) {
+                int ix = x + it[i].x, iy = y + it[i].y;
+                if (it[i].type == I_LABEL)
+                    put_str(ix, iy, it[i].label, A_DLG, w - it[i].x - 1);
+                else if (it[i].type == I_FIELD) {
+                    put_hot(ix, iy, it[i].label, A_DLG, A_DLGHOT);
+                    int lw = (int)strlen(it[i].label) - (strchr(it[i].label, '&') != NULL);
+                    field_draw(it[i].field, ix + lw, iy, it[i].w - lw, i == focus);
+                } else if (it[i].type == I_CHECK) {
+                    put_str(ix, iy, *it[i].check ? "[x] " : "[ ] ", A_DLG, 4);
+                    put_hot(ix + 4, iy, it[i].label, A_DLG, A_DLGHOT);
+                    if (i == focus)
+                        curx = ix + 1, cury = iy;
+                } else {
+                    button_draw(ix, iy, it[i].label, i == focus);
+                }
+            }
+            screen_flush();
+        }
+        get_event(&e);
+        Item *f = &it[focus];
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q'))
+            return -1;
+        if (e.key == K_MOUSE) {
+            if (e.m != M_DOWN)
+                continue;
+            for (int i = 0; i < n; i++) {
+                int iw = it[i].type == I_BUTTON ? button_width(it[i].label)
+                         : it[i].type == I_CHECK ? (int)strlen(it[i].label) + 4 : it[i].w;
+                if (it[i].type == I_LABEL || e.my != y + it[i].y || e.mx < x + it[i].x || e.mx >= x + it[i].x + iw)
+                    continue;
+                focus = i;
+                if (it[i].type == I_BUTTON)
+                    return it[i].ret;
+                if (it[i].type == I_CHECK)
+                    *it[i].check = !*it[i].check;
+            }
+            continue;
+        }
+        if (e.key == K_ENTER)
+            return it[f->type == I_BUTTON ? focus : def].ret;
+        if (f->type == I_FIELD && field_key(f->field, &e))
+            continue;
+        int d = 0;
+        if (e.key == 9 || e.key == K_DOWN || e.key == K_RIGHT)
+            d = 1;
+        else if (e.key == K_BTAB || e.key == K_UP || e.key == K_LEFT)
+            d = -1;
+        if (d) {
+            do
+                focus = (focus + d + n) % n;
+            while (it[focus].type == I_LABEL);
+            if (it[focus].type == I_FIELD)
+                it[focus].field->all = it[focus].field->n > 0;
+            continue;
+        }
+        if (e.key == ' ' && f->type == I_CHECK)
+            *f->check = !*f->check;
+        else if (e.key == ' ' && f->type == I_BUTTON)
+            return f->ret;
+        else if ((e.mod & ALT) || (letters && e.key < 128)) {
+            for (int i = 0; i < n; i++)
+                if (it[i].type != I_LABEL && hot_letter(it[i].label) == tolower(e.key & 127)) {
+                    focus = i;
+                    if (it[i].type == I_BUTTON)
+                        return it[i].ret;
+                    if (it[i].type == I_CHECK)
+                        *it[i].check = !*it[i].check;
+                    break;
+                }
+        }
+    }
+}
+
+/* Text (lines separated by \n) and up to four buttons; returns the index. */
+static int ask(const char *title, const char *text, bool low, const char *b0, const char *b1, const char *b2,
+               const char *b3)
+{
+    const char *bt[4] = {b0, b1, b2, b3};
+    char t[1024], *save = NULL;
+    Item it[12];
+    int n = 0, w = str_width(title) + 6, bw = 0, nb = 0;
+    snprintf(t, sizeof t, "%s", text);
+    for (char *l = strtok_r(t, "\n", &save); l && n < 8; l = strtok_r(NULL, "\n", &save)) {
+        it[n] = (Item){I_LABEL, 3, 2 + n, 0, l, NULL, NULL, 0};
+        w = imax(w, str_width(l) + 6);
+        n++;
+    }
+    int lines = n;
+    for (; nb < 4 && bt[nb]; nb++)
+        bw += button_width(bt[nb]) + 2;
+    w = imin(imax(w, bw + 4), W);
+    int x = (w - bw + 2) / 2;
+    for (int i = 0; i < nb; i++) {
+        it[n++] = (Item){I_BUTTON, x, lines + 3, 0, bt[i], NULL, NULL, i};
+        x += button_width(bt[i]) + 2;
+    }
+    return run_form(title, w, lines + 5, it, n, lines, low);
+}
+
+/* scrollable text */
+static void show_text(const char *title, const char *const *line, int n, int w)
+{
+    int top = 0;
+    Ev e;
+    for (;;) {
+        int h = imin(n + 5, H - 2), rows = imax(h - 5, 1);
+        int x = imax((W - w) / 2, 0), y = imax((H - h) / 2, 0);
+        top = clamp(top, 0, n - rows);
+        if (!input_pending()) {
+            draw_all(-1, NULL);
+            draw_box(x, y, w, h, A_DLG, title);
+            for (int i = 0; i < rows && top + i < n; i++)
+                put_str(x + 3, y + 2 + i, line[top + i], line[top + i][0] == ' ' ? A_DLG : A_DLGHOT, w - 5);
+            button_draw(x + w / 2 - 4, y + h - 2, "&Close", true);
+            if (rows < n)
+                put_str(x + 3, y + h - 2, "More: arrow keys", A_DLG, w / 2 - 8);
+            curx = -1;
+            screen_flush();
+        }
+        get_event(&e);
+        if (e.key == K_UP || (e.key == K_MOUSE && e.m == M_WHEELUP))
+            top--;
+        else if (e.key == K_DOWN || (e.key == K_MOUSE && e.m == M_WHEELDOWN))
+            top++;
+        else if (e.key == K_PGUP)
+            top -= rows;
+        else if (e.key == K_PGDN)
+            top += rows;
+        else if (e.key == K_RESIZE || (e.key == K_MOUSE && e.m != M_DOWN))
+            continue;
+        else
+            return;
+    }
+}
+
+/* the file list of Open and Save As */
+typedef struct {
+    char *name;
+    bool  dir;
+    off_t size;
+} Entry;
+
+typedef struct {
+    Entry *e;
+    int    n, cap;
+} Dir;
+
+static int entry_cmp(const void *pa, const void *pb)
+{
+    const Entry *a = pa, *b = pb;
+    if (a->dir != b->dir)
+        return a->dir ? -1 : 1;
+    bool ha = a->name[0] == '.' && strcmp(a->name, ".."), hb = b->name[0] == '.' && strcmp(b->name, "..");
+    if (ha != hb) /* hidden files last */
+        return ha ? 1 : -1;
+    int c = strcasecmp(a->name, b->name);
+    return c ? c : strcmp(a->name, b->name);
+}
+
+static void dir_free(Dir *d)
+{
+    for (int i = 0; i < d->n; i++)
+        free(d->e[i].name);
+    free(d->e);
+    *d = (Dir){0};
+}
+
+static bool dir_read(const char *path, Dir *d)
+{
+    DIR *h = opendir(path);
+    if (!h)
+        return false;
+    dir_free(d);
+    struct dirent *de;
+    while ((de = readdir(h))) {
+        if (!strcmp(de->d_name, ".") || (!strcmp(de->d_name, "..") && !strcmp(path, "/")))
+            continue;
+        struct stat st = {0};
+        fstatat(dirfd(h), de->d_name, &st, 0);
+        if (st.st_mode && !S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))
+            continue;
+        if (d->n == d->cap) {
+            d->cap = d->cap * 2 + 64;
+            d->e = xrealloc(d->e, (size_t)d->cap * sizeof *d->e);
+        }
+        d->e[d->n++] = (Entry){xstrdup(de->d_name), S_ISDIR(st.st_mode), st.st_size};
+    }
+    closedir(h);
+    if (d->n)
+        qsort(d->e, (size_t)d->n, sizeof *d->e, entry_cmp);
+    return true;
+}
+
+/* directory + name -> path; understands ~ and absolute names */
+static void path_join(char *o, size_t cap, const char *dir, const char *name)
+{
+    const char *home = getenv("HOME");
+    int n;
+    if (name[0] == '~' && (name[1] == '/' || !name[1]) && home)
+        n = snprintf(o, cap, "%s%s", home, name + 1);
+    else if (name[0] == '/')
+        n = snprintf(o, cap, "%s", name);
+    else
+        n = snprintf(o, cap, "%s%s%s", dir, !strcmp(dir, "/") ? "" : "/", name);
+    if (n < 0 || (size_t)n >= cap) /* too long: never use a part of it */
+        o[0] = 0;
+}
+
+static void size_text(char *o, size_t cap, off_t n)
+{
+    if (n < 10000)
+        snprintf(o, cap, "%d", (int)n);
+    else if (n < (off_t)10000 << 10)
+        snprintf(o, cap, "%dK", (int)(n >> 10));
+    else
+        snprintf(o, cap, "%lldM", (long long)(n >> 20));
+}
+
+static bool file_dialog(bool save, const char *start, const char *name, char *res, size_t cap)
+{
+    static char dir[PATH_MAX];
+    static Field f;
+    char t[PATH_MAX];
+    Dir d = {0};
+    int *show = NULL, nshow = 0, sel = 0, top = 0, focus = 0; /* focus: 0 name, 1 OK, 2 Cancel */
+    bool moved = false, fresh = true, ok = false;
+    Ev e;
+    if (start && *start) {
+        char *r = realpath(start, NULL);
+        snprintf(dir, sizeof dir, "%s", r ? r : start);
+        free(r);
+    }
+    if (!dir[0] && !getcwd(dir, sizeof dir))
+        strcpy(dir, "/");
+    field_set(&f, name ? name : "");
+    if (!dir_read(dir, &d) && (strcpy(dir, "/"), !dir_read(dir, &d)))
+        return false;
+    for (;;) {
+        if (fresh) { /* the entries that contain the typed text */
+            fresh = false;
+            show = xrealloc(show, (size_t)(d.n + 1) * sizeof *show);
+            nshow = 0;
+            bool filter = !save && f.n && !f.all && !strchr(f.s, '/') && f.s[0] != '~';
+            for (int i = 0; i < d.n; i++)
+                if (!filter || strcasestr(d.e[i].name, f.s))
+                    show[nshow++] = i;
+            sel = top = 0;
+        }
+        int w = imin(W - 2, 66), h = imin(H - 2, 22), rows = imax(h - 8, 1);
+        int x = (W - w) / 2, y = imax((H - h) / 2, 0);
+        sel = clamp(sel, 0, nshow - 1);
+        top = clamp(top, sel - rows + 1, sel);
+        const char *okb = save ? "&Save" : "&Open";
+        int bx = x + w - 2 - button_width(okb) - button_width("&Cancel") - 2, by = y + h - 2;
+        if (!input_pending()) {
+            draw_all(-1, NULL);
+            curx = -1;
+            draw_box(x, y, w, h, A_DLG, save ? "Save As" : "Open");
+            put_str(x + 2, y + 1, "File name:", A_DLG, w - 4);
+            field_draw(&f, x + 13, y + 1, imax(w - 15, 1), focus == 0);
+            put_str(x + 2, y + 2, "Directory:", A_DLG, w - 4);
+            put_path(x + 13, y + 2, dir, A_DLG, w - 15);
+            fill(x + 1, y + 3, w - 2, 1, glyph(0x2500, '-'), A_DLG);
+            for (int r = 0; r < rows && top + r < nshow; r++) {
+                const Entry *en = &d.e[show[top + r]];
+                bool on = top + r == sel && (moved || !save);
+                int at = on ? A_LSEL : en->dir ? A_LDIR : A_LIST;
+                fill(x + 2, y + 4 + r, w - 4, 1, ' ', at);
+                int k = put_str(x + 3, y + 4 + r, en->name, at, w - 16);
+                if (en->dir) {
+                    put(x + 3 + k, y + 4 + r, '/', at);
+                } else {
+                    size_text(t, sizeof t, en->size);
+                    put_str(x + w - 3 - (int)strlen(t), y + 4 + r, t, at, 10);
+                }
+            }
+            if (!nshow)
+                put_str(x + 3, y + 4, "(no matching files)", A_MOFF, w - 6);
+            if (nshow > rows) {
+                fill(x + w - 1, y + 4, 1, rows, glyph(0x2591, ':'), A_DLG);
+                put(x + w - 1, y + 4 + thumb_pos(rows, sel, nshow - 1), glyph(0x2588, '#'), A_DLG);
+            }
+            fill(x + 1, by - 1, w - 2, 1, glyph(0x2500, '-'), A_DLG);
+            put_str(x + 2, by, save ? "Type a name" : "Type to search, arrows to choose", A_DLG, bx - x - 3);
+            button_draw(bx, by, okb, focus == 1);
+            button_draw(bx + button_width(okb) + 2, by, "&Cancel", focus == 2);
+            screen_flush();
+        }
+        get_event(&e);
+        bool go = false;
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q') || (e.key == 'c' && (e.mod & ALT)))
+            break;
+        if (e.key == K_MOUSE) {
+            if (e.m == M_WHEELUP || e.m == M_WHEELDOWN) {
+                sel = clamp(sel + (e.m == M_WHEELUP ? -3 : 3), 0, nshow - 1);
+                moved = true;
+            } else if (e.m == M_DOWN && e.my >= y + 4 && e.my < y + 4 + rows && e.mx > x && e.mx < x + w - 1 &&
+                       top + e.my - y - 4 < nshow) {
+                sel = top + e.my - y - 4;
+                moved = true;
+                focus = 0;
+                if (e.clicks >= 2)
+                    go = true;
+                else if (save && !d.e[show[sel]].dir)
+                    field_set(&f, d.e[show[sel]].name);
+            } else if (e.m == M_DOWN && e.my == by && e.mx >= bx) {
+                if (e.mx < bx + button_width(okb))
+                    go = true;
+                else if (e.mx >= bx + button_width(okb) + 2 && e.mx < x + w - 2)
+                    break;
+            }
+        } else if (e.key == K_UP || e.key == K_DOWN || e.key == K_PGUP || e.key == K_PGDN) {
+            int step = e.key == K_UP ? -1 : e.key == K_DOWN ? 1 : e.key == K_PGUP ? -rows : rows;
+            if (moved || !save || step < 0)
+                sel = clamp(sel + step, 0, nshow - 1);
+            moved = nshow > 0;
+            focus = 0;
+            if (save && moved && !d.e[show[sel]].dir)
+                field_set(&f, d.e[show[sel]].name);
+        } else if (e.key == 9 || e.key == K_BTAB) {
+            focus = (focus + (e.key == 9 ? 1 : 2)) % 3;
+        } else if (e.key == K_ENTER || (focus && e.key == ' ') || (e.key == hot_letter(okb) && (e.mod & ALT))) {
+            if (focus == 2 && e.key != hot_letter(okb))
+                break;
+            go = true;
+        } else if (focus && (e.key == K_LEFT || e.key == K_RIGHT)) {
+            focus = 3 - focus;
+        } else if (focus == 0) {
+            int n0 = f.n;
+            if (field_key(&f, &e) && (f.n != n0 || e.key >= 32) && e.key != K_LEFT && e.key != K_RIGHT &&
+                e.key != K_HOME && e.key != K_END) {
+                moved = false;
+                fresh = true;
+            }
+        }
+        if (!go)
+            continue;
+
+        const Entry *en = nshow ? &d.e[show[sel]] : NULL;
+        struct stat st;
+        bool use_list = en && moved && (!save || en->dir);
+        if (!use_list && f.n) {
+            path_join(t, sizeof t, dir, f.s);
+            if (stat(t, &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) {
+                    ok = true;
+                    break;
+                }
+            } else if (save) {
+                ok = true;
+                break;
+            } else if (en && !strchr(f.s, '/') && !f.all) {
+                use_list = true; /* the first match of the typed text */
+            } else {
+                char q[600];
+                snprintf(q, sizeof q, "%.500s\ndoes not exist. Create a new file?", t);
+                if (ask("Open", q, false, "&Create", "&Cancel", NULL, NULL) == 0) {
+                    ok = true;
+                    break;
+                }
+                continue;
+            }
+        } else if (!use_list && en && !save) {
+            use_list = true;
+        }
+        if (use_list) {
+            path_join(t, sizeof t, dir, en->name);
+            if (!en->dir) {
+                ok = true;
+                break;
+            }
+        } else if (!f.n) {
+            continue;
+        }
+        char *r = realpath(t, NULL); /* go into a directory */
+        if (r && strlen(r) < sizeof dir && dir_read(r, &d)) {
+            strcpy(dir, r);
+            if (!save || !use_list)
+                field_set(&f, "");
+            moved = false;
+            fresh = true;
+        } else {
+            ask("Open", "Cannot open this directory.", false, "&OK", NULL, NULL, NULL);
+        }
+        free(r);
+    }
+    dir_free(&d);
+    free(show);
+    if (ok)
+        snprintf(res, cap, "%s", t);
+    return ok;
+}
+
+/* ---- 12 search -------------------------------------------------------- */
+
+static Field f_find, f_with;
+static bool  opt_case, opt_word;
+
+/* Lower case for ASCII, Latin, Greek and Cyrillic.  The length of the text
+ * stays the same, so that offsets in the result fit the original. */
+static void fold(char *o, const char *s, int n)
+{
+    for (int i = 0; i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            o[i++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            continue;
+        }
+        uint32_t u;
+        int l = dec(s + i, n - i, &u);
+        if (l == 2) {
+            if ((u >= 0xc0 && u <= 0xde && u != 0xd7) || (u >= 0x391 && u <= 0x3a9) || (u >= 0x410 && u <= 0x42f))
+                u += 0x20;
+            else if (u >= 0x400 && u <= 0x40f)
+                u += 0x50;
+            else if ((u >= 0x100 && u <= 0x12f) || (u >= 0x132 && u <= 0x137) || (u >= 0x14a && u <= 0x177))
+                u |= 1;
+            else if ((u >= 0x139 && u <= 0x148) || (u >= 0x179 && u <= 0x17e))
+                u += u & 1;
+            enc(u, o + i);
+        } else {
+            memcpy(o + i, s + i, (size_t)l);
+        }
+        i += l;
+    }
+}
+
+/* Prepared search text.  line_match() looks for it in one line. */
+static char needle[PATH_MAX];
+static int  nneedle;
+static Str  folded;
+
+static void search_prepare(void)
+{
+    nneedle = f_find.n;
+    if (opt_case)
+        memcpy(needle, f_find.s, (size_t)f_find.n);
+    else
+        fold(needle, f_find.s, f_find.n);
+}
+
+static const char *line_text(const Line *l)
+{
+    if (opt_case)
+        return l->s;
+    if (folded.cap < l->len) {
+        folded.cap = (size_t)l->len * 2;
+        folded.s = xrealloc(folded.s, folded.cap);
+    }
+    fold(folded.s, l->s, (int)l->len);
+    return folded.s;
+}
+
+static int next_match(const char *s, int n, int from)
+{
+    while (nneedle && from + nneedle <= n) {
+        const char *q = memmem(s + from, (size_t)(n - from), needle, (size_t)nneedle);
+        if (!q)
+            return -1;
+        int i = (int)(q - s), e = i + nneedle;
+        if (!opt_word || ((i == 0 || !is_word(s[i - 1])) && (e == n || !is_word(s[e]))))
+            return i;
+        from = i + 1;
+    }
+    return -1;
+}
+
+/* Finds from p; *wrapped is set if the search went past the end. */
+static bool find_text(const Buf *b, Pos p, bool backward, Pos *res, bool *wrapped)
+{
+    search_prepare();
+    *wrapped = false;
+    for (int k = 0; k <= b->n; k++) {
+        int y = backward ? (p.y - k + 2 * b->n) % b->n : (p.y + k) % b->n;
+        const Line *l = ln(b, y);
+        if ((int)l->len < nneedle)
+            continue;
+        const char *s = line_text(l);
+        int at = -1;
+        if (!backward) {
+            at = next_match(s, (int)l->len, k ? 0 : p.x);
+        } else {
+            for (int i = next_match(s, (int)l->len, 0); i >= 0 && (k || i < p.x); i = next_match(s, (int)l->len, i + 1))
+                at = i;
+        }
+        if (at >= 0) {
+            *res = (Pos){y, at};
+            *wrapped = k == b->n || (backward ? y > p.y : y < p.y);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- 13 commands ------------------------------------------------------ */
+
+enum {
+    C_NONE, C_NEW, C_OPEN, C_SAVE, C_SAVEAS, C_CLOSE, C_EXIT,
+    C_UNDO, C_REDO, C_CUT, C_COPY, C_PASTE, C_DELETE, C_SELALL, C_MARK, C_DELLINE, C_DUPLINE,
+    C_FIND, C_NEXT, C_PREV, C_REPLACE, C_GOTO,
+    C_NUMBERS, C_SYNTAX, C_NEXTFILE, C_FILE,
+    C_BLUE = C_FILE + MAXBUF, C_DARK, C_LIGHT, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
+};
+
+static bool quitting;
+
+static void moved_cursor(Buf *b)
+{
+    b->want = -1;
+    b->follow = true;
+    b->joinkind = JOIN_NONE;
+}
+
+static void clear_sel(Buf *b) { b->sel = b->mark = false; }
+
+static void edited(Buf *b)
+{
+    b->want = -1;
+    b->follow = true;
+    clear_sel(b);
+}
+
+static bool delete_sel(Buf *b)
+{
+    if (!has_sel(b))
+        return false;
+    Pos s, e;
+    sel_range(b, &s, &e);
+    ed_delete(b, s, e, JOIN_NONE);
+    b->c = s;
+    edited(b);
+    return true;
+}
+
+static void insert_text(Buf *b, const char *s, size_t n, int kind)
+{
+    bool g = has_sel(b);
+    if (g) {
+        group_begin(b);
+        delete_sel(b);
+    }
+    Pos p = ed_insert(b, b->c, s, n, kind);
+    b->c = p;
+    if (g)
+        group_end(b);
+    edited(b);
+}
+
+/* Pasted text: one kind of line break, valid UTF-8, no control characters. */
+static void insert_paste(Buf *b, const Str *p)
+{
+    Str t = {0};
+    for (size_t i = 0; i < p->n;) {
+        uint32_t c;
+        int l = dec(p->s + i, (int)(p->n - i > 8 ? 8 : p->n - i), &c);
+        if (c == '\r') {
+            str_add(&t, "\n", 1);
+            if (i + 1 < p->n && p->s[i + 1] == '\n')
+                i++;
+        } else if ((c & ~0xffu) == BAD) {
+            str_add(&t, "?", 1);
+        } else if (c >= 32 || c == '\t' || c == '\n') {
+            str_add(&t, p->s + i, (size_t)l);
+        }
+        i += (size_t)l;
+    }
+    if (t.n)
+        insert_text(b, t.s, t.n, JOIN_NONE);
+    free(t.s);
+}
+
+/* Also gives copied text to the clipboard of the user's own computer:
+ * OSC 52 travels through SSH to the terminal program. */
+static void osc52(const char *s, size_t n)
+{
+    static const char B[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (n > 100000 || term_linux)
+        return;
+    Str t = {0};
+    str_puts(&t, "\x1b]52;c;");
+    for (size_t i = 0; i < n; i += 3) {
+        const unsigned char *u = (const unsigned char *)s + i;
+        uint32_t v = (uint32_t)u[0] << 16 | (i + 1 < n ? (uint32_t)u[1] << 8 : 0) | (i + 2 < n ? u[2] : 0);
+        char q[4] = {B[v >> 18], B[v >> 12 & 63], i + 1 < n ? B[v >> 6 & 63] : '=', i + 2 < n ? B[v & 63] : '='};
+        str_add(&t, q, 4);
+    }
+    str_puts(&t, "\a");
+    if (in_screen) { /* screen passes on strings of at most 768 bytes */
+        for (size_t i = 0; i < t.n; i += 700) {
+            str_puts(&out, "\x1bP");
+            str_add(&out, t.s + i, t.n - i < 700 ? t.n - i : 700);
+            str_puts(&out, "\x1b\\");
+        }
+    } else {
+        str_add(&out, t.s, t.n);
+        if (in_tmux) { /* for tmux without set-clipboard */
+            str_puts(&out, "\x1bPtmux;\x1b");
+            str_add(&out, t.s, t.n);
+            str_puts(&out, "\x1b\\");
+        }
+    }
+    free(t.s);
+}
+
+static bool copy_sel(Buf *b)
+{
+    if (!has_sel(b)) {
+        say(false, "Nothing is selected. Use Shift and arrow keys, or F8.");
+        return false;
+    }
+    Pos s, e;
+    size_t n;
+    sel_range(b, &s, &e);
+    char *t = get_range(b, s, e, &n);
+    clip.n = 0;
+    str_add(&clip, t, n);
+    free(t);
+    osc52(clip.s, clip.n);
+    b->mark = false;
+    return true;
+}
+
+static Pos step_left(const Buf *b, Pos p)
+{
+    if (p.x > 0)
+        p.x = prev_char(ln(b, p.y)->s, p.x);
+    else if (p.y > 0)
+        p = (Pos){p.y - 1, (int)ln(b, p.y - 1)->len};
+    return p;
+}
+
+static Pos step_right(const Buf *b, Pos p)
+{
+    const Line *l = ln(b, p.y);
+    if (p.x < (int)l->len)
+        p.x = next_char(l->s, (int)l->len, p.x);
+    else if (p.y < b->n - 1)
+        p = (Pos){p.y + 1, 0};
+    return p;
+}
+
+static Pos word_left(const Buf *b, Pos p)
+{
+    if (p.x == 0)
+        return step_left(b, p);
+    const char *s = ln(b, p.y)->s;
+    while (p.x > 0 && !is_word(s[p.x - 1]))
+        p.x--;
+    while (p.x > 0 && is_word(s[p.x - 1]))
+        p.x--;
+    return p;
+}
+
+static Pos word_right(const Buf *b, Pos p)
+{
+    const Line *l = ln(b, p.y);
+    if (p.x >= (int)l->len)
+        return step_right(b, p);
+    while (p.x < (int)l->len && is_word(l->s[p.x]))
+        p.x++;
+    while (p.x < (int)l->len && !is_word(l->s[p.x]))
+        p.x++;
+    return p;
+}
+
+static void move_lines(Buf *b, int d)
+{
+    if (b->want < 0)
+        b->want = x_to_col(ln(b, b->c.y), b->c.x);
+    int y = clamp(b->c.y + d, 0, b->n - 1);
+    b->c = (Pos){y, col_to_x(ln(b, y), b->want)};
+}
+
+static void set_pos(Buf *b, int y, int x)
+{
+    b->c.y = clamp(y, 0, b->n - 1);
+    b->c.x = clamp(x, 0, (int)ln(b, b->c.y)->len);
+}
+
+static void new_line(Buf *b, bool indent)
+{
+    const Line *l = ln(b, b->c.y);
+    int k = 0, end = b->c.x;
+    if (has_sel(b)) {
+        Pos s, e;
+        sel_range(b, &s, &e);
+        l = ln(b, s.y);
+        end = s.x;
+    }
+    while (indent && k < end && (l->s[k] == ' ' || l->s[k] == '\t'))
+        k++;
+    char *t = xmalloc((size_t)k + 1);
+    t[0] = '\n';
+    if (k)
+        memcpy(t + 1, l->s, (size_t)k);
+    insert_text(b, t, (size_t)k + 1, JOIN_NONE);
+    free(t);
+}
+
+/* Tab and Shift+Tab: indent the selected lines, or insert at the cursor. */
+static void indent_key(Buf *b, bool back_out)
+{
+    char pad[17];
+    int unit = b->spaces ? clamp(b->step, 1, 16) : 1;
+    memset(pad, b->spaces ? ' ' : '\t', sizeof pad);
+    bool multi = has_sel(b) && b->an.y != b->c.y;
+    if (!multi && !back_out) {
+        if (b->spaces)
+            unit -= x_to_col(ln(b, b->c.y), b->c.x) % unit;
+        insert_text(b, pad, (size_t)unit, JOIN_TYPE);
+        return;
+    }
+    Pos s = b->c, e = b->c;
+    if (multi)
+        sel_range(b, &s, &e);
+    int last = multi && e.x == 0 ? e.y - 1 : e.y;
+    group_begin(b);
+    for (int y = s.y; y <= last; y++) {
+        const Line *l = ln(b, y);
+        int d = 0;
+        if (!back_out) {
+            if (!l->len)
+                continue;
+            ed_insert(b, (Pos){y, 0}, pad, (size_t)unit, JOIN_NONE);
+            d = unit;
+        } else {
+            int k = 0;
+            if (l->len && l->s[0] == '\t')
+                k = 1;
+            else
+                while (k < (int)l->len && k < b->step && l->s[k] == ' ')
+                    k++;
+            ed_delete(b, (Pos){y, 0}, (Pos){y, k}, JOIN_NONE);
+            d = -k;
+        }
+        if (b->c.y == y && !(b->c.x == 0 && d > 0))
+            b->c.x = imax(b->c.x + d, 0);
+        if (b->an.y == y && !(b->an.x == 0 && d > 0))
+            b->an.x = imax(b->an.x + d, 0);
+    }
+    group_end(b);
+    b->want = -1;
+    b->follow = true;
+}
+
+static void delete_key(Buf *b, bool backspace, bool word)
+{
+    if (delete_sel(b)) {
+        b->joinkind = JOIN_NONE;
+        return;
+    }
+    Pos p = b->c;
+    if (backspace) {
+        Pos q = word ? word_left(b, p) : step_left(b, p);
+        ed_delete(b, q, p, JOIN_BACK);
+        b->c = q;
+    } else {
+        ed_delete(b, p, word ? word_right(b, p) : step_right(b, p), JOIN_DEL);
+    }
+    edited(b);
+}
+
+static void delete_line(Buf *b)
+{
+    int y = b->c.y;
+    if (y < b->n - 1)
+        ed_delete(b, (Pos){y, 0}, (Pos){y + 1, 0}, JOIN_NONE);
+    else if (y > 0) {
+        ed_delete(b, (Pos){y - 1, (int)ln(b, y - 1)->len}, (Pos){y, (int)ln(b, y)->len}, JOIN_NONE);
+        y--;
+    } else
+        ed_delete(b, (Pos){0, 0}, (Pos){0, (int)ln(b, 0)->len}, JOIN_NONE);
+    set_pos(b, y, 0);
+    edited(b);
+}
+
+static void duplicate_line(Buf *b)
+{
+    const Line *l = ln(b, b->c.y);
+    char *t = xmalloc((size_t)l->len + 1);
+    if (l->len)
+        memcpy(t, l->s, l->len);
+    t[l->len] = '\n';
+    ed_insert(b, (Pos){b->c.y, 0}, t, (size_t)l->len + 1, JOIN_NONE);
+    free(t);
+    b->c.y++;
+    edited(b);
+}
+
+static void select_match(Buf *b, Pos p)
+{
+    b->an = p;
+    b->c = (Pos){p.y, p.x + nneedle};
+    b->sel = true;
+    b->mark = false;
+    moved_cursor(b);
+}
+
+static void find_again(bool backward)
+{
+    Buf *b = cur();
+    Pos p = b->c, s, e;
+    bool wrapped;
+    if (has_sel(b)) {
+        sel_range(b, &s, &e);
+        p = backward ? s : e;
+    }
+    if (!find_text(b, p, backward, &s, &wrapped)) {
+        say(true, "Not found: %.200s", f_find.s);
+        return;
+    }
+    select_match(b, s);
+    if (wrapped)
+        say(false, backward ? "Continued from the end of the file" : "Continued from the start of the file");
+}
+
+/* a short selection becomes the text to search for */
+static void find_default(const Buf *b)
+{
+    if (has_sel(b) && b->an.y == b->c.y) {
+        Pos s, e;
+        size_t n;
+        sel_range(b, &s, &e);
+        if (e.x - s.x < 200) {
+            char *t = get_range(b, s, e, &n);
+            field_set(&f_find, t);
+            free(t);
+        }
+    }
+    f_find.all = f_find.n > 0;
+    f_find.cur = f_find.n;
+    f_with.all = f_with.n > 0;
+}
+
+static void cmd_find(void)
+{
+    Item it[] = {
+        {I_FIELD, 3, 2, 50, "&Find: ", &f_find, NULL, 0},
+        {I_CHECK, 3, 4, 0, "&Match upper and lower case", NULL, &opt_case, 0},
+        {I_CHECK, 3, 5, 0, "&Whole word", NULL, &opt_word, 0},
+        {I_BUTTON, 15, 7, 0, "Find &Next", NULL, NULL, 1},
+        {I_BUTTON, 31, 7, 0, "&Cancel", NULL, NULL, -1},
+    };
+    find_default(cur());
+    if (run_form("Find", 56, 9, it, LEN(it), 0, false) == 1 && f_find.n)
+        find_again(false);
+}
+
+/* Replaces the matches of line y that start at or after x. */
+static int replace_line(Buf *b, int y, int x)
+{
+    const Line *l = ln(b, y);
+    if ((int)l->len - x < nneedle)
+        return 0;
+    const char *s = line_text(l);
+    int first = next_match(s, (int)l->len, x), count = 0, at = first;
+    if (first < 0)
+        return 0;
+    Str t = {0};
+    for (int m = first; m >= 0; m = next_match(s, (int)l->len, at)) {
+        str_add(&t, l->s + at, (size_t)(m - at));
+        str_add(&t, f_with.s, (size_t)f_with.n);
+        at = m + nneedle;
+        count++;
+    }
+    ed_delete(b, (Pos){y, first}, (Pos){y, at}, JOIN_NONE);
+    ed_insert(b, (Pos){y, first}, t.s, t.n, JOIN_NONE);
+    free(t.s);
+    return count;
+}
+
+static int replace_all(Buf *b, Pos from)
+{
+    int count = 0;
+    search_prepare();
+    group_begin(b);
+    for (int y = from.y; y < b->n; y++)
+        count += replace_line(b, y, y == from.y ? from.x : 0);
+    group_end(b);
+    set_pos(b, b->c.y, b->c.x);
+    const Line *l = ln(b, b->c.y); /* not inside a character */
+    while (b->c.x > 0 && b->c.x < (int)l->len && (l->s[b->c.x] & 0xc0) == 0x80)
+        b->c.x--;
+    return count;
+}
+
+static void cmd_replace(void)
+{
+    Item it[] = {
+        {I_FIELD, 3, 2, 50, "&Find:         ", &f_find, NULL, 0},
+        {I_FIELD, 3, 4, 50, "Replace &with: ", &f_with, NULL, 0},
+        {I_CHECK, 3, 6, 0, "&Match upper and lower case", NULL, &opt_case, 0},
+        {I_CHECK, 3, 7, 0, "Wh&ole word", NULL, &opt_word, 0},
+        {I_BUTTON, 5, 9, 0, "Ask &Each Time", NULL, NULL, 1},
+        {I_BUTTON, 25, 9, 0, "Replace &All", NULL, NULL, 2},
+        {I_BUTTON, 43, 9, 0, "&Cancel", NULL, NULL, -1},
+    };
+    Buf *b = cur();
+    find_default(b);
+    int r = run_form("Replace", 56, 11, it, LEN(it), 0, false), count = 0;
+    if (r < 1 || !f_find.n)
+        return;
+    if (r == 2) {
+        count = replace_all(b, (Pos){0, 0});
+        edited(b);
+    } else {
+        Pos p = b->c, start, e, m;
+        if (has_sel(b))
+            sel_range(b, &p, &e);
+        start = p;
+        bool past = false, wrapped;
+        while (find_text(b, p, false, &m, &wrapped)) {
+            if (wrapped && past)
+                break;
+            past = past || wrapped;
+            if (past && pos_cmp(m, start) >= 0)
+                break;
+            select_match(b, m);
+            scroll_to_cursor(b);
+            int a = ask("Replace", "Replace this one?", b->c.y - b->top < text_h() / 2, "&Replace", "&Skip", "&All",
+                        "&Cancel");
+            if (a == 0) {
+                group_begin(b);
+                ed_delete(b, m, (Pos){m.y, m.x + nneedle}, JOIN_NONE);
+                p = ed_insert(b, m, f_with.s, (size_t)f_with.n, JOIN_NONE);
+                group_end(b);
+                if (past && m.y == start.y)
+                    start.x += f_with.n - nneedle;
+                b->c = p;
+                b->sel = false;
+                count++;
+            } else if (a == 1) {
+                p = (Pos){m.y, m.x + nneedle};
+            } else {
+                if (a == 2)
+                    count += replace_all(b, (Pos){0, 0});
+                break;
+            }
+        }
+        edited(b);
+    }
+    if (count)
+        say(false, "%d replaced. Ctrl+Z takes it back.", count);
+    else
+        say(true, "Not found: %.200s", f_find.s);
+}
+
+static void cmd_goto(void)
+{
+    static Field f;
+    char t[64];
+    Buf *b = cur();
+    snprintf(t, sizeof t, "&Line (1-%d): ", b->n);
+    Item it[] = {
+        {I_FIELD, 3, 2, 34, t, &f, NULL, 0},
+        {I_BUTTON, 10, 4, 0, "&OK", NULL, NULL, 1},
+        {I_BUTTON, 20, 4, 0, "&Cancel", NULL, NULL, -1},
+    };
+    f.all = f.n > 0;
+    if (run_form("Go to Line", 40, 6, it, LEN(it), 0, false) != 1 || !f.n)
+        return;
+    long v = strtol(f.s, NULL, 10);
+    set_pos(b, v < 1 ? 0 : v > b->n ? b->n - 1 : (int)v - 1, 0);
+    clear_sel(b);
+    moved_cursor(b);
+    b->top = imax(b->c.y - text_h() / 2, 0);
+}
+
+static void oops(const char *what, const char *path)
+{
+    char t[700];
+    snprintf(t, sizeof t, "%s\n%.500s\n%s", what, path, strerror(errno));
+    ask("Error", t, false, "&OK", NULL, NULL, NULL);
+}
+
+static void dir_of(const Buf *b, char *o, size_t cap)
+{
+    const char *s = b->path ? strrchr(b->path, '/') : NULL;
+    if (s)
+        snprintf(o, cap, "%.*s", s == b->path ? 1 : (int)(s - b->path), b->path);
+    else
+        snprintf(o, cap, "%s", b->path ? "." : "");
+}
+
+static bool save_buf(Buf *b, bool as)
+{
+    char p[PATH_MAX], d[PATH_MAX], t[900];
+    struct stat st;
+    if (!b->path || as) {
+        dir_of(b, d, sizeof d);
+        if (!file_dialog(true, d, b->path ? base_name(b->path) : "", p, sizeof p))
+            return false;
+        if (stat(p, &st) == 0 && !(b->exists && st.st_dev == b->dev && st.st_ino == b->ino)) {
+            snprintf(t, sizeof t, "%.500s\nalready exists. Replace it?", p);
+            if (ask("Save As", t, false, "&Replace", "&Cancel", NULL, NULL) != 0)
+                return false;
+        }
+    } else {
+        snprintf(p, sizeof p, "%s", b->path);
+        if (b->exists && stat(p, &st) == 0 &&
+            (st.st_size != b->size || st.st_mtim.tv_sec != b->mtime.tv_sec || st.st_mtim.tv_nsec != b->mtime.tv_nsec)) {
+            snprintf(t, sizeof t, "%.500s\nwas changed by another program after you opened it.\nOverwrite those changes?", p);
+            if (ask("Save", t, false, "&Overwrite", "&Cancel", NULL, NULL) != 0)
+                return false;
+        }
+    }
+    bool latin1 = b->latin1;
+    if (latin1 && !fits_latin1(b)) {
+        if (ask("Save", "This file is Latin-1, but the text now has characters\nthat Latin-1 does not have. Save it as UTF-8?",
+                false, "&Save as UTF-8", "&Cancel", NULL, NULL) != 0)
+            return false;
+        b->latin1 = false;
+    }
+    if (!buf_save(b, p)) {
+        b->latin1 = latin1;
+        bool denied = errno == EACCES || errno == EPERM || errno == EROFS;
+        oops(denied ? "You may not write to this file. Use Save As to save a copy." : "Cannot save", p);
+        return false;
+    }
+    if (!b->path || strcmp(b->path, p)) {
+        free(b->path);
+        b->path = xstrdup(p);
+        b->lang = lang_find(b);
+        b->hlv = 0;
+    }
+    b->readonly = false;
+    b->meta_dirty = false;
+    b->saved = b->upos;
+    b->joinkind = JOIN_NONE;
+    say(false, "Saved %.150s (%d lines)", base_name(p), b->n - (b->n > 1 && !ln(b, b->n - 1)->len));
+    return true;
+}
+
+/* false: the user wants to keep the file open */
+static bool may_close(Buf *b)
+{
+    if (!is_dirty(b))
+        return true;
+    char t[600];
+    snprintf(t, sizeof t, "Save the changes to\n%.500s?", title_of(b));
+    int a = ask("dcedit", t, false, "&Save", "&Don't Save", "&Cancel", NULL);
+    return a == 1 || (a == 0 && save_buf(b, false));
+}
+
+static void add_buf(Buf *b)
+{
+    Buf *c = nbuf ? cur() : NULL;
+    if (c && !c->path && !is_dirty(c) && !c->nop && c->n == 1 && !ln(c, 0)->len) { /* unused and empty */
+        buf_free(c);
+        bufs[curbuf] = b;
+        return;
+    }
+    bufs[nbuf] = b;
+    curbuf = nbuf++;
+}
+
+static bool open_path(const char *path, int line)
+{
+    struct stat st;
+    if (stat(path, &st) == 0)
+        for (int i = 0; i < nbuf; i++)
+            if (bufs[i]->exists && bufs[i]->dev == st.st_dev && bufs[i]->ino == st.st_ino) {
+                curbuf = i;
+                return true;
+            }
+    if (nbuf == MAXBUF) {
+        say(true, "Too many open files");
+        return false;
+    }
+    Buf *b = buf_load(path);
+    if (!b) {
+        if (tty_active)
+            oops("Cannot open", path);
+        return false;
+    }
+    add_buf(b);
+    if (line > 0) {
+        set_pos(b, line - 1, 0);
+        b->top = imax(b->c.y - text_h() / 2, 0);
+    }
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s.save", path);
+    if (stat(p, &st) == 0)
+        say(false, "Unsaved work from an interrupted session is in %.150s", base_name(p));
+    else if (!b->exists)
+        say(false, "New file");
+    return true;
+}
+
+static void cmd_close(void)
+{
+    Buf *b = cur();
+    if (!may_close(b))
+        return;
+    buf_free(b);
+    memmove(bufs + curbuf, bufs + curbuf + 1, (size_t)(nbuf - curbuf - 1) * sizeof *bufs);
+    nbuf--;
+    if (!nbuf)
+        bufs[nbuf++] = buf_new();
+    curbuf = imin(curbuf, nbuf - 1);
+}
+
+static void cmd_exit(void)
+{
+    for (int i = 0; i < nbuf; i++)
+        if (is_dirty(bufs[i])) {
+            curbuf = i;
+            if (!may_close(bufs[i]))
+                return;
+        }
+    quitting = true;
+}
+
+static void cmd_help(void)
+{
+    static const char *const T[] = {
+        "Menus",
+        "  Esc or F10       open the menu bar, then arrows or a letter",
+        "  Alt+F, Alt+E...  open a menu directly",
+        "  Mouse            menus, cursor, selection, scroll bar",
+        "",
+        "Files",
+        "  Ctrl+N  new      Ctrl+O  open     Ctrl+S  save",
+        "  Ctrl+W  close    F6      next     Ctrl+Q  exit",
+        "",
+        "Selecting and editing",
+        "  Shift+arrows     select text. If your terminal does not support",
+        "                   this, press F8 and then use the arrows.",
+        "  Ctrl+A  all      Ctrl+X  cut      Ctrl+C  copy",
+        "  Ctrl+V  paste    Ctrl+Z  undo     Ctrl+Y  redo",
+        "  Ctrl+K  delete the line           Ctrl+D  duplicate the line",
+        "  Tab and Shift+Tab indent the selected lines",
+        "  Ins              insert or overwrite",
+        "",
+        "Moving",
+        "  Ctrl+arrows      by word          Home, End     line",
+        "  PgUp, PgDn       by page          Ctrl+Home/End file",
+        "  Ctrl+G           go to a line",
+        "",
+        "Searching",
+        "  Ctrl+F  find     F3  next         Shift+F3  previous",
+        "  Ctrl+R  replace",
+        "",
+        "Clipboard",
+        "  Copied text also goes to the clipboard of your own computer if",
+        "  the terminal allows it (OSC 52). Paste from your computer with",
+        "  the paste key of the terminal, usually Ctrl+Shift+V. Hold Shift",
+        "  to select with the mouse as the terminal does.",
+    };
+    show_text("Help", T, LEN(T), 72);
+}
+
+static bool cmd_enabled(int c)
+{
+    const Buf *b = cur();
+    switch (c) {
+    case C_UNDO: return b->upos > 0;
+    case C_REDO: return b->upos < b->nop;
+    case C_CUT: case C_COPY: case C_DELETE: return has_sel(b);
+    case C_PASTE: return clip.n > 0;
+    case C_NEXT: case C_PREV: return f_find.n > 0;
+    case C_NEXTFILE: return nbuf > 1;
+    default: return true;
+    }
+}
+
+static void run_cmd(int c)
+{
+    Buf *b = cur();
+    char p[PATH_MAX], d[PATH_MAX];
+    if (c != C_MARK)
+        b->joinkind = JOIN_NONE;
+    switch (c) {
+    case C_NEW:
+        if (nbuf == MAXBUF)
+            say(true, "Too many open files");
+        else
+            add_buf(buf_new());
+        break;
+    case C_OPEN:
+        dir_of(b, d, sizeof d);
+        if (file_dialog(false, d, NULL, p, sizeof p))
+            open_path(p, 0);
+        break;
+    case C_SAVE: save_buf(b, false); break;
+    case C_SAVEAS: save_buf(b, true); break;
+    case C_CLOSE: cmd_close(); break;
+    case C_EXIT: cmd_exit(); break;
+    case C_UNDO:
+    case C_REDO:
+        if (!(c == C_UNDO ? do_undo(b) : do_redo(b)))
+            say(false, c == C_UNDO ? "Nothing to undo" : "Nothing to redo");
+        edited(b);
+        break;
+    case C_CUT:
+        if (copy_sel(b))
+            delete_sel(b);
+        break;
+    case C_COPY:
+        if (copy_sel(b))
+            say(false, "Copied");
+        break;
+    case C_PASTE:
+        if (clip.n)
+            insert_text(b, clip.s, clip.n, JOIN_NONE);
+        else
+            say(false, "The clipboard is empty. Use the paste key of your terminal for text from elsewhere.");
+        break;
+    case C_DELETE: delete_sel(b); break;
+    case C_SELALL:
+        b->an = (Pos){0, 0};
+        set_pos(b, b->n - 1, INT_MAX);
+        b->sel = true;
+        b->mark = false;
+        b->follow = false;
+        break;
+    case C_MARK:
+        if (b->mark) {
+            b->mark = false;
+        } else {
+            b->an = b->c;
+            b->sel = b->mark = true;
+            say(false, "Move to select, then Ctrl+C, Ctrl+X or Del. F8 ends.");
+        }
+        break;
+    case C_DELLINE: delete_line(b); break;
+    case C_DUPLINE: duplicate_line(b); break;
+    case C_FIND: cmd_find(); break;
+    case C_NEXT:
+    case C_PREV:
+        if (f_find.n)
+            find_again(c == C_PREV);
+        else
+            cmd_find();
+        break;
+    case C_REPLACE: cmd_replace(); break;
+    case C_GOTO: cmd_goto(); break;
+    case C_NUMBERS: cfg.numbers = !cfg.numbers; config_save(); break;
+    case C_SYNTAX: cfg.syntax = !cfg.syntax; config_save(); break;
+    case C_NEXTFILE: curbuf = (curbuf + 1) % nbuf; break;
+    case C_BLUE: case C_DARK: case C_LIGHT:
+        cfg.theme = c - C_BLUE;
+        config_save();
+        colors_init();
+        front_invalidate();
+        break;
+    case C_TAB: {
+        static Field f;
+        snprintf(p, sizeof p, "%d", cfg.tab);
+        field_set(&f, p);
+        Item it[] = {
+            {I_FIELD, 3, 2, 34, "&Width of a tab (1-16): ", &f, NULL, 0},
+            {I_BUTTON, 10, 4, 0, "&OK", NULL, NULL, 1},
+            {I_BUTTON, 20, 4, 0, "&Cancel", NULL, NULL, -1},
+        };
+        if (run_form("Tab Width", 40, 6, it, LEN(it), 0, false) == 1 && atoi(f.s) > 0) {
+            cfg.tab = clamp(atoi(f.s), 1, 16);
+            config_save();
+        }
+        break;
+    }
+    case C_SPACES:
+        b->spaces = !b->spaces;
+        cfg.spaces = b->spaces;
+        config_save();
+        break;
+    case C_INDENT: cfg.indent = !cfg.indent; config_save(); break;
+    case C_CRLF:
+        b->crlf = !b->crlf;
+        b->meta_dirty = true;
+        break;
+    case C_HELP: cmd_help(); break;
+    case C_ABOUT:
+        ask("About", "dcedit " VERSION "\nA text editor in the style of MS-DOS Edit\nfor Linux terminals and SSH.", false, "&OK",
+            NULL, NULL, NULL);
+        break;
+    default:
+        if (c >= C_FILE && c < C_FILE + nbuf)
+            curbuf = c - C_FILE;
+        break;
+    }
+}
+
+/* ---- 14 menus --------------------------------------------------------- */
+
+typedef struct {
+    int         cmd; /* 0: separator */
+    const char *label, *key, *hint;
+} MItem;
+
+static const MItem M_FILE[] = {
+    {C_NEW, "&New", "Ctrl+N", "Start a new, empty file"},
+    {C_OPEN, "&Open...", "Ctrl+O", "Open a file"},
+    {C_SAVE, "&Save", "Ctrl+S", "Save the file"},
+    {C_SAVEAS, "Save &As...", "", "Save the file with another name"},
+    {C_CLOSE, "&Close", "Ctrl+W", "Close the file"},
+    {0, NULL, NULL, NULL},
+    {C_EXIT, "E&xit", "Ctrl+Q", "Leave the editor"},
+};
+static const MItem M_EDIT[] = {
+    {C_UNDO, "&Undo", "Ctrl+Z", "Take back the last change"},
+    {C_REDO, "&Redo", "Ctrl+Y", "Do the change again"},
+    {0, NULL, NULL, NULL},
+    {C_CUT, "Cu&t", "Ctrl+X", "Move the selected text to the clipboard"},
+    {C_COPY, "&Copy", "Ctrl+C", "Copy the selected text to the clipboard"},
+    {C_PASTE, "&Paste", "Ctrl+V", "Insert the text of the clipboard"},
+    {C_DELETE, "&Delete", "Del", "Delete the selected text"},
+    {0, NULL, NULL, NULL},
+    {C_SELALL, "Select &All", "Ctrl+A", "Select the whole file"},
+    {C_MARK, "&Mark Text", "F8", "Select with the arrow keys alone"},
+    {0, NULL, NULL, NULL},
+    {C_DELLINE, "Delete &Line", "Ctrl+K", "Delete the line of the cursor"},
+    {C_DUPLINE, "Duplicate L&ine", "Ctrl+D", "Copy the line of the cursor below it"},
+};
+static const MItem M_SEARCH[] = {
+    {C_FIND, "&Find...", "Ctrl+F", "Find text"},
+    {C_NEXT, "Find &Next", "F3", "Find the same text again"},
+    {C_PREV, "Find &Previous", "Shift+F3", "Find the same text backwards"},
+    {C_REPLACE, "&Replace...", "Ctrl+R", "Find text and replace it"},
+    {0, NULL, NULL, NULL},
+    {C_GOTO, "&Go to Line...", "Ctrl+G", "Move to a line by its number"},
+};
+static const MItem M_OPTIONS[] = {
+    {C_BLUE, "&Blue", "", "Colors: the blue of MS-DOS Edit"},
+    {C_DARK, "&Dark", "", "Colors: dark background"},
+    {C_LIGHT, "&Light", "", "Colors: light background"},
+    {0, NULL, NULL, NULL},
+    {C_TAB, "Tab &Width...", "", "How wide a tab character is shown"},
+    {C_SPACES, "Tab Inserts &Spaces", "", "The Tab key inserts spaces instead of a tab"},
+    {C_INDENT, "&Auto Indent", "", "A new line starts below the text of the previous one"},
+    {C_CRLF, "D&OS Line Endings", "", "Save this file with CR LF line endings"},
+};
+static const MItem M_HELP[] = {
+    {C_HELP, "&Keys", "F1", "The keys of the editor"},
+    {C_ABOUT, "&About", "", "About dcedit"},
+};
+
+static int menu_items(int m, const MItem **res)
+{
+    static MItem view[4 + MAXBUF];
+    static char  name[MAXBUF][100], key[MAXBUF][8];
+    switch (m) {
+    case 0: *res = M_FILE; return LEN(M_FILE);
+    case 1: *res = M_EDIT; return LEN(M_EDIT);
+    case 2: *res = M_SEARCH; return LEN(M_SEARCH);
+    case 4: *res = M_OPTIONS; return LEN(M_OPTIONS);
+    case 5: *res = M_HELP; return LEN(M_HELP);
+    default: break;
+    }
+    int n = 0;
+    view[n++] = (MItem){C_NUMBERS, "&Line Numbers", "", "Show the number of each line"};
+    view[n++] = (MItem){C_SYNTAX, "&Syntax Colors", "", "Color the code by its type"};
+    view[n++] = (MItem){0, NULL, NULL, NULL};
+    view[n++] = (MItem){C_NEXTFILE, "&Next File", "F6", "Go to the next open file"};
+    for (int i = 0; i < nbuf; i++) {
+        const char *s = base_name(title_of(bufs[i]));
+        int w = 0, k = 0, l = (int)strlen(s);
+        while (k < l && w < 24 && k < 70) { /* whole characters only */
+            uint32_t c;
+            k += dec(s + k, l - k, &c);
+            w += cwidth(c);
+        }
+        char t[80];
+        snprintf(t, sizeof t, "%.*s", k, s);
+        for (char *q = t; *q; q++) /* & would mark a hot letter */
+            *q = *q == '&' ? '+' : *q;
+        snprintf(name[i], sizeof name[i], "%s%d %s%s", i < 9 ? "&" : "", i + 1, t, is_dirty(bufs[i]) ? " *" : "");
+        snprintf(key[i], sizeof key[i], i < 9 ? "Alt+%d" : "", i + 1);
+        view[n++] = (MItem){C_FILE + i, name[i], key[i], "Go to this file"};
+    }
+    *res = view;
+    return n;
+}
+
+static bool cmd_checked(int c)
+{
+    const Buf *b = cur();
+    switch (c) {
+    case C_NUMBERS: return cfg.numbers;
+    case C_SYNTAX: return cfg.syntax;
+    case C_BLUE: case C_DARK: case C_LIGHT: return cfg.theme == c - C_BLUE;
+    case C_SPACES: return b->spaces;
+    case C_INDENT: return cfg.indent;
+    case C_CRLF: return b->crlf;
+    case C_MARK: return b->mark;
+    default: return c == C_FILE + curbuf;
+    }
+}
+
+/* Shows the menu and returns the chosen command. */
+static int run_menu(int m, bool open)
+{
+    const int M = LEN(MENU_TITLE);
+    int sel = 0;
+    bool held = false; /* the mouse button that opened the menu is still down */
+    Ev e;
+    for (;;) {
+        const MItem *it;
+        int n = menu_items(m, &it), w = 0, kw = 0;
+        for (int i = 0; i < n; i++)
+            if (it[i].cmd) {
+                w = imax(w, str_width(it[i].label));
+                kw = imax(kw, (int)strlen(it[i].key));
+            }
+        w += kw + 6;
+        int x = imax(imin(menu_x(m), W - w - 2), 0), h = imin(n, H - 4);
+        int off = clamp(sel - h + 1, 0, n); /* long list of files in a low window */
+        if (!input_pending()) {
+            draw_all(m, open && sel >= 0 ? it[sel].hint : "Press a letter, or use the arrow keys and Enter. Esc closes.");
+            if (open) {
+                draw_box(x, 1, w, h + 2, A_MENU, NULL);
+                for (int r = 0; r < h; r++) {
+                    int i = r + off;
+                    if (!it[i].cmd) {
+                        fill(x, 2 + r, w, 1, glyph(0x2500, '-'), A_MENU);
+                        put(x, 2 + r, glyph(0x251c, '+'), A_MENU);
+                        put(x + w - 1, 2 + r, glyph(0x2524, '+'), A_MENU);
+                        continue;
+                    }
+                    bool en = cmd_enabled(it[i].cmd), on = i == sel;
+                    int at = on ? A_MSEL : en ? A_MENU : A_MOFF;
+                    fill(x + 1, 2 + r, w - 2, 1, ' ', at);
+                    if (cmd_checked(it[i].cmd))
+                        put(x + 1, 2 + r, glyph(0x2022, '*'), at);
+                    put_hot(x + 3, 2 + r, it[i].label, at, !en ? at : on ? A_MSELHOT : A_MHOT);
+                    put_str(x + w - 2 - (int)strlen(it[i].key), 2 + r, it[i].key, at, kw);
+                }
+            }
+            curx = -1;
+            screen_flush();
+        }
+        get_event(&e);
+        int pick = -1;
+        if (e.key == K_MOUSE) {
+            if (e.m > M_UP)
+                continue;
+            if (e.my == 0 && e.m != M_UP) {
+                int k = -1;
+                for (int i = 0; i < M; i++)
+                    if (e.mx >= menu_x(i) && e.mx < menu_x(i + 1))
+                        k = i;
+                if (e.m == M_DOWN && (k < 0 || (k == m && open)))
+                    return C_NONE;
+                if (k >= 0 && (k != m || !open)) {
+                    m = k;
+                    sel = 0;
+                    open = true;
+                }
+                held = held || e.m == M_DRAG;
+                continue;
+            }
+            int r = e.my - 2 + off;
+            bool in = open && e.mx > x && e.mx < x + w - 1 && e.my >= 2 && e.my < 2 + h;
+            if (in && it[r].cmd)
+                sel = r;
+            if (in && e.m == M_DRAG)
+                held = true;
+            if (e.m == M_DOWN && !in)
+                return C_NONE;
+            if (in && it[r].cmd && (e.m == M_DOWN || (e.m == M_UP && held)))
+                pick = r;
+        } else if (e.key == K_ESC || e.key == K_F10 || e.key == CT('c')) {
+            return C_NONE;
+        } else if (e.key == K_LEFT || e.key == K_RIGHT || e.key == 9 || e.key == K_BTAB) {
+            m = (m + (e.key == K_LEFT || e.key == K_BTAB ? M - 1 : 1)) % M;
+            sel = 0;
+        } else if (e.key == K_UP || e.key == K_DOWN) {
+            if (!open)
+                open = true;
+            else
+                do
+                    sel = (sel + (e.key == K_UP ? n - 1 : 1)) % n;
+                while (!it[sel].cmd);
+        } else if (e.key == K_HOME) {
+            sel = 0;
+        } else if (e.key == K_END) {
+            sel = n - 1;
+        } else if (e.key == K_ENTER) {
+            if (open)
+                pick = sel;
+            open = true;
+        } else if (e.key >= 32 && e.key < 127) {
+            int c = tolower(e.key);
+            if (open && !(e.mod & ALT))
+                for (int i = 0; i < n; i++)
+                    if (it[i].cmd && hot_letter(it[i].label) == c)
+                        pick = sel = i;
+            if (!open || (e.mod & ALT))
+                for (int i = 0; i < M; i++)
+                    if (hot_letter(MENU_TITLE[i]) == c) {
+                        m = i;
+                        sel = 0;
+                        open = true;
+                    }
+        } else if (e.key < 32) { /* a shortcut such as Ctrl+S works here too */
+            ipos--;
+            return C_NONE;
+        }
+        if (pick >= 0 && cmd_enabled(it[pick].cmd))
+            return it[pick].cmd;
+    }
+}
+
+/* ---- 15 main ---------------------------------------------------------- */
+
+static void mouse_event(Buf *b, const Ev *e)
+{
+    enum { D_NONE, D_TEXT, D_BAR };
+    static int drag;
+    int h = text_h(), x0 = text_x(b);
+    if (e->m == M_WHEELUP || e->m == M_WHEELDOWN) {
+        b->top = clamp(b->top + (e->m == M_WHEELUP ? -3 : 3), 0, imax(b->n - h, 0));
+        b->follow = false;
+        return;
+    }
+    if (e->m == M_UP) {
+        drag = D_NONE;
+        return;
+    }
+    if (e->m == M_DOWN) {
+        drag = D_NONE;
+        if (e->my == 0) {
+            for (int i = 0; i < LEN(MENU_TITLE); i++)
+                if (e->mx >= menu_x(i) && e->mx < menu_x(i + 1)) {
+                    int c = run_menu(i, true);
+                    if (c)
+                        run_cmd(c);
+                    return;
+                }
+            return;
+        }
+        if (e->my == H - 2 && (e->mx == 1 || e->mx == W - 2)) {
+            b->left = imax(b->left + (e->mx == 1 ? -8 : 8), 0);
+            b->follow = false;
+            return;
+        }
+        if (e->mx == W - 1 && e->my >= 2 && e->my < 2 + h) {
+            if (e->my == 2 || e->my == 1 + h) {
+                move_lines(b, e->my == 2 ? -1 : 1);
+                clear_sel(b);
+                b->follow = true;
+                return;
+            }
+            drag = D_BAR;
+        } else if (e->my >= 2 && e->my < 2 + h && e->mx < W - 1) {
+            drag = D_TEXT;
+        }
+    }
+    if (drag == D_BAR && h > 3) {
+        int r = clamp(e->my - 3, 0, h - 3);
+        b->top = (int)((int64_t)r * imax(b->n - h, 0) / (h - 3));
+        b->follow = false;
+    } else if (drag == D_TEXT) {
+        int y = clamp(b->top + e->my - 2, 0, b->n - 1);
+        Pos p = {y, col_to_x(ln(b, y), imax(e->mx - x0, 0) + b->left)};
+        bool more = e->m == M_DRAG || (e->mod & SHIFT);
+        if (more && !b->sel)
+            b->an = b->c;
+        if (!more) {
+            clear_sel(b);
+            b->an = p;
+        }
+        b->sel = true;
+        b->c = p;
+        moved_cursor(b);
+        const Line *l = ln(b, y);
+        if (e->m == M_DOWN && e->clicks == 2) { /* word */
+            int s = p.x, t = p.x;
+            while (s > 0 && is_word(l->s[s - 1]))
+                s--;
+            while (t < (int)l->len && is_word(l->s[t]))
+                t++;
+            b->an.x = s;
+            b->c.x = t;
+        } else if (e->m == M_DOWN && e->clicks == 3) { /* line */
+            b->an.x = 0;
+            b->c = y < b->n - 1 ? (Pos){y + 1, 0} : (Pos){y, (int)l->len};
+        }
+    }
+}
+
+static bool move_key(Buf *b, const Ev *e)
+{
+    bool ctrl = e->mod & CTRL, extend = (e->mod & SHIFT) || b->mark;
+    if (e->key < K_UP || e->key > K_PGDN)
+        return false;
+    Pos old = b->c;
+    if (has_sel(b) && !extend && !ctrl && (e->key == K_LEFT || e->key == K_RIGHT)) {
+        Pos s, t;
+        sel_range(b, &s, &t);
+        b->c = e->key == K_LEFT ? s : t;
+        clear_sel(b);
+        moved_cursor(b);
+        return true;
+    }
+    int page = imax(text_h() - 1, 1);
+    const Line *l = ln(b, b->c.y);
+    bool vertical = false;
+    switch (e->key) {
+    case K_UP: move_lines(b, -1); vertical = true; break;
+    case K_DOWN: move_lines(b, 1); vertical = true; break;
+    case K_PGUP: b->top = imax(b->top - page, 0); move_lines(b, -page); vertical = true; break;
+    case K_PGDN: b->top = clamp(b->top + page, 0, imax(b->n - text_h(), 0)); move_lines(b, page); vertical = true; break;
+    case K_LEFT: b->c = ctrl ? word_left(b, b->c) : step_left(b, b->c); break;
+    case K_RIGHT: b->c = ctrl ? word_right(b, b->c) : step_right(b, b->c); break;
+    case K_HOME:
+        if (ctrl) {
+            set_pos(b, 0, 0);
+        } else { /* first the start of the text, then the start of the line */
+            int k = 0;
+            while (k < (int)l->len && (l->s[k] == ' ' || l->s[k] == '\t'))
+                k++;
+            b->c.x = b->c.x == k ? 0 : k;
+        }
+        break;
+    case K_END: set_pos(b, ctrl ? b->n - 1 : b->c.y, INT_MAX); break;
+    default: break;
+    }
+    if (extend && !b->sel) {
+        b->an = old;
+        b->sel = true;
+    } else if (!extend) {
+        b->sel = false;
+    }
+    int want = b->want;
+    moved_cursor(b);
+    if (vertical)
+        b->want = want;
+    return true;
+}
+
+static void handle(const Ev *e)
+{
+    Buf *b = cur();
+    int k = e->key, c = C_NONE;
+    if (k == K_RESIZE)
+        return;
+    message[0] = 0;
+    if (k == K_MOUSE) {
+        mouse_event(b, e);
+        return;
+    }
+    if (k == K_PASTE) {
+        insert_paste(b, &paste);
+        return;
+    }
+    if (move_key(b, e))
+        return;
+    if (e->mod & ALT) {
+        if (k == K_BS) {
+            delete_key(b, true, true);
+            return;
+        }
+        if (k >= '1' && k <= '9' && k - '1' < nbuf) {
+            curbuf = k - '1';
+            return;
+        }
+        if (k == 'x')
+            c = C_EXIT;
+        for (int i = 0; i < LEN(MENU_TITLE) && !c; i++)
+            if (hot_letter(MENU_TITLE[i]) == k)
+                c = run_menu(i, true);
+        if (c)
+            run_cmd(c);
+        return;
+    }
+    switch (k) {
+    case K_ESC:
+        if (b->mark) {
+            clear_sel(b);
+            return;
+        }
+        c = run_menu(0, false);
+        break;
+    case K_F10: c = run_menu(0, false); break;
+    case K_ENTER: new_line(b, cfg.indent && !input_pending()); return; /* not when text is streaming in */
+    case K_BS: delete_key(b, true, false); return;
+    case K_DEL:
+        if ((e->mod & SHIFT) && has_sel(b))
+            c = C_CUT;
+        else {
+            delete_key(b, false, e->mod & CTRL);
+            return;
+        }
+        break;
+    case K_INS:
+        if (e->mod & SHIFT)
+            c = C_PASTE;
+        else if (e->mod & CTRL)
+            c = C_COPY;
+        else
+            overwrite = !overwrite;
+        break;
+    case 9: indent_key(b, false); return;
+    case K_BTAB: indent_key(b, true); return;
+    case 0: case K_F8: c = C_MARK; break;
+    case K_F1: c = C_HELP; break;
+    case K_F2: case CT('s'): c = C_SAVE; break;
+    case K_F3: c = e->mod & SHIFT ? C_PREV : C_NEXT; break;
+    case K_F13: c = C_PREV; break; /* PuTTY: Shift+F3 */
+    case K_F6: c = C_NEXTFILE; break;
+    case CT('n'): c = C_NEW; break;
+    case CT('o'): c = C_OPEN; break;
+    case CT('w'): c = C_CLOSE; break;
+    case CT('q'): c = C_EXIT; break;
+    case CT('z'): c = C_UNDO; break;
+    case CT('y'): c = C_REDO; break;
+    case CT('x'): c = C_CUT; break;
+    case CT('c'): c = C_COPY; break;
+    case CT('v'): c = C_PASTE; break;
+    case CT('a'): c = C_SELALL; break;
+    case CT('k'): c = C_DELLINE; break;
+    case CT('d'): c = C_DUPLINE; break;
+    case CT('f'): c = C_FIND; break;
+    case CT('r'): c = C_REPLACE; break;
+    case CT('g'): case CT('l'): c = C_GOTO; break;
+    default:
+        if (k >= 32 && k < K_NONE) {
+            char u[4];
+            int n = enc((uint32_t)k, u);
+            const Line *l = ln(b, b->c.y);
+            if (overwrite && !has_sel(b) && b->c.x < (int)l->len) {
+                group_begin(b);
+                ed_delete(b, b->c, step_right(b, b->c), JOIN_NONE);
+                insert_text(b, u, (size_t)n, JOIN_NONE);
+                group_end(b);
+            } else {
+                insert_text(b, u, (size_t)n, JOIN_TYPE);
+            }
+        }
+        return;
+    }
+    if (c)
+        run_cmd(c);
+}
+
+static void on_signal(int s)
+{
+    if (s == SIGWINCH)
+        got_winch = 1;
+    else
+        got_hup = 1;
+}
+
+static void on_crash(int s)
+{
+    term_restore();
+    signal(s, SIG_DFL);
+    raise(s);
+}
+
+static void signals_init(void)
+{
+    static const int wait[] = {SIGWINCH, SIGHUP, SIGTERM, SIGINT, SIGQUIT};
+    struct sigaction sa = {.sa_handler = on_signal};
+    sigset_t block;
+    sigemptyset(&block);
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < LEN(wait); i++) {
+        sigaction(wait[i], &sa, NULL);
+        sigaddset(&block, wait[i]);
+    }
+    sigprocmask(SIG_BLOCK, &block, &wait_mask); /* delivered only inside ppoll */
+    for (int i = 0; i < LEN(wait); i++)
+        sigdelset(&wait_mask, wait[i]);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+#ifndef __SANITIZE_ADDRESS__
+    static const int crash[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
+    for (int i = 0; i < LEN(crash); i++)
+        signal(crash[i], on_crash);
+#else
+    (void)on_crash;
+#endif
+}
+
+static void term_detect(void)
+{
+    const char *t = getenv("TERM"), *ct = getenv("COLORTERM"), *nc = getenv("NO_COLOR");
+    t = t ? t : "";
+    term_linux = !strcmp(t, "linux");
+    in_tmux = getenv("TMUX") != NULL;
+    in_screen = !in_tmux && !strncmp(t, "screen", 6);
+    if (nc && *nc)
+        color_mode = CM_NONE;
+    else if (ct && (!strcmp(ct, "truecolor") || !strcmp(ct, "24bit")))
+        color_mode = CM_TRUE;
+    else if (strstr(t, "256") || strstr(t, "direct") || !strncmp(t, "xterm", 5))
+        color_mode = CM_256;
+    else if (!strncmp(t, "vt1", 3) || !strncmp(t, "vt2", 3))
+        color_mode = CM_NONE;
+    else
+        color_mode = CM_16;
+    /* Servers often have no locale at all although the terminal is UTF-8, so
+     * ASCII is used only if another character set is named. */
+    const char *v[] = {getenv("LC_ALL"), getenv("LC_CTYPE"), getenv("LANG")};
+    for (int i = 0; i < 3; i++)
+        if (v[i] && *v[i]) {
+            const char *dot = strchr(v[i], '.');
+            ascii_only = dot && strncasecmp(dot + 1, "utf", 3);
+            break;
+        }
+}
+
+static const char USAGE[] =
+    "Usage: dcedit [OPTIONS] [+LINE] [FILE]...\n"
+    "       command | dcedit -\n"
+    "\n"
+    "A text editor in the style of MS-DOS Edit.  Esc opens the menus, F1 shows\n"
+    "the keys.\n"
+    "\n"
+    "  +LINE               put the cursor on this line of the next file\n"
+    "  -                   read the text from standard input\n"
+    "  -t, --theme NAME    blue, dark or light\n"
+    "      --color MODE    auto, true, 256, 16 or none\n"
+    "      --ascii         do not use line drawing characters\n"
+    "      --unicode       use them whatever the locale is\n"
+    "      --no-mouse      leave the mouse to the terminal\n"
+    "  -h, --help          this help\n"
+    "  -V, --version       version\n"
+    "\n"
+    "Settings are kept in ~/.config/dcedit/config.\n";
+
+static void fail(const char *f, const char *a)
+{
+    fputs("dcedit: ", stderr);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+    fprintf(stderr, f, a);
+#pragma GCC diagnostic pop
+    fputc('\n', stderr);
+    exit(2);
+}
+
+int main(int argc, char **argv)
+{
+    static const char *const MODES[] = {"none", "16", "256", "true"};
+    const char *start_dir = NULL;
+    char problem[300] = "";
+    int line = 0;
+    bool opts = true;
+    term_detect();
+    config_load();
+    for (int pass = 0; pass < 2; pass++) { /* options first, then files */
+        opts = true;
+        for (int i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (opts && a[0] == '-' && a[1]) {
+                bool theme = !strcmp(a, "-t") || !strcmp(a, "--theme"), color = !strcmp(a, "--color");
+                if ((theme || color) && i + 1 >= argc)
+                    fail("%s needs a value", a);
+                if (!strcmp(a, "--")) {
+                    opts = false;
+                } else if (theme) {
+                    cfg.theme = theme_find(argv[++i]);
+                    if (cfg.theme < 0)
+                        fail("unknown theme '%s' (blue, dark, light)", argv[i]);
+                } else if (color) {
+                    const char *v = argv[++i];
+                    int m = -1;
+                    for (int k = 0; k < LEN(MODES); k++)
+                        if (!strcmp(v, MODES[k]))
+                            m = k;
+                    if (m >= 0)
+                        color_mode = m;
+                    else if (strcmp(v, "auto"))
+                        fail("unknown color mode '%s' (auto, true, 256, 16, none)", v);
+                } else if (!strcmp(a, "--ascii")) {
+                    ascii_only = true;
+                } else if (!strcmp(a, "--unicode")) {
+                    ascii_only = false;
+                } else if (!strcmp(a, "--no-mouse")) {
+                    use_mouse = false;
+                } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+                    fputs(USAGE, stdout);
+                    return 0;
+                } else if (!strcmp(a, "-V") || !strcmp(a, "--version")) {
+                    puts("dcedit " VERSION);
+                    return 0;
+                } else {
+                    fail("unknown option '%s' (see dcedit --help)", a);
+                }
+                continue;
+            }
+            if (!pass)
+                continue;
+            if (opts && a[0] == '+' && isdigit((unsigned char)a[1])) {
+                line = atoi(a + 1);
+                continue;
+            }
+            struct stat st;
+            if (opts && !strcmp(a, "-")) {
+                char *s;
+                size_t n;
+                if (isatty(0))
+                    fail("%s", "nothing is piped to standard input");
+                Buf *b = buf_new();
+                if (!read_all(0, 0, &s, &n) || !buf_fill(b, s, n))
+                    fail("cannot read standard input: %s", strerror(errno));
+                b->lang = lang_find(b);
+                b->saved = -1; /* ask before it is lost */
+                if (nbuf < MAXBUF)
+                    add_buf(b);
+                set_pos(b, line - 1, 0);
+            } else if (stat(a, &st) == 0 && S_ISDIR(st.st_mode)) {
+                start_dir = a;
+            } else if (!open_path(a, line)) {
+                snprintf(problem, sizeof problem, "Cannot open %.150s: %s", a, strerror(errno));
+            }
+            line = 0;
+        }
+    }
+    const char *term = getenv("TERM");
+    if (!isatty(1) || (term && !strcmp(term, "dumb")))
+        fail("%s", "a terminal is needed (with ssh, use: ssh -t host dcedit FILE)");
+    if (!isatty(0) && (tty_in = open("/dev/tty", O_RDWR | O_CLOEXEC)) < 0)
+        fail("%s", "cannot open /dev/tty");
+    if (!nbuf) {
+        if (problem[0])
+            fail("%s", problem);
+        bufs[nbuf++] = buf_new();
+    } else if (problem[0]) {
+        say(true, "%s", problem);
+    }
+    curbuf = 0;
+    signals_init();
+    colors_init();
+    term_start();
+    for (int i = 0; i < nbuf; i++) /* +LINE: the window size is known now */
+        bufs[i]->top = bufs[i]->c.y ? imax(bufs[i]->c.y - text_h() / 2, 0) : 0;
+    if (start_dir) {
+        char p[PATH_MAX];
+        if (file_dialog(false, start_dir, NULL, p, sizeof p))
+            open_path(p, 0);
+    }
+    while (!quitting) {
+        if (!input_pending()) {
+            draw_all(-1, NULL);
+            screen_flush();
+        }
+        Ev e;
+        get_event(&e);
+        handle(&e);
+    }
+    term_restore();
+#ifdef __SANITIZE_ADDRESS__ /* let the leak checker see only real leaks */
+    for (int i = 0; i < nbuf; i++)
+        buf_free(bufs[i]);
+    free(back), free(front), free(out.s), free(paste.s), free(clip.s), free(folded.s);
+    back = front = NULL;
+#endif
+    return 0;
+}
