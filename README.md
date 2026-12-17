@@ -5,7 +5,23 @@ C. It has the menus, dialogs, shadows and two windows of the original, and the
 keys people know today, such as Ctrl+S and Ctrl+C. It is made for use over SSH
 and needs nothing but libc: no ncurses and no terminfo.
 
-![Searching, two windows, the File menu and the blue theme](preview.png)
+![Searching with a regular expression](screenshots/find.png)
+
+## Screenshots
+
+dcedit in Windows Terminal.
+
+Two windows: source code above, a log that is being followed below.
+
+![Two windows](screenshots/split.png)
+
+The File menu with the recent files.
+
+![The File menu](screenshots/menu.png)
+
+The blue theme, with three lines selected.
+
+![The blue theme](screenshots/blue.png)
 
 ## Build
 
