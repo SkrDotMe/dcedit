@@ -14,7 +14,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <locale.h>
 #include <poll.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -23,13 +25,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 #define LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* ---- 1 utilities ------------------------------------------------------ */
@@ -270,12 +275,12 @@ typedef struct {
     Pos   c, an;          /* cursor, selection anchor */
     bool  sel, mark;
     int   want; /* column that up and down try to keep, -1: none */
-    int   top, left;
+    int   top, topx, left; /* first visible line, and the byte its first visible row starts at */
     bool  follow; /* scroll to the cursor */
     bool  crlf, latin1, readonly, meta_dirty, spaces;
     int   step; /* indentation step when using spaces */
     const Lang *lang;
-    int   hlv; /* lines with a valid syntax state */
+    int   hlv, hld, hlmax; /* validity of the syntax states, see hl_note() */
     Op   *op;
     int   nop, opcap, upos, saved;
     size_t opbytes;
@@ -286,7 +291,44 @@ typedef struct {
     ino_t ino;
     off_t size;
     struct timespec mtime;
+    /* watching the file */
+    bool  tail;          /* show what is added to the file, like tail -f */
+    bool  seen_set, told; /* a change on the disk was noticed, and reported */
+    off_t seen_size;
+    struct timespec seen;
+    /* automatic backup */
+    char *abs;        /* absolute path */
+    int   id;
+    uint32_t changes, bak_changes;
+    int64_t bak_due;
+    int   bak_wait;   /* ms between backups */
+    char  bak[200];   /* name of the backup, "" if there is none */
 } Buf;
+
+/* What one window shows.  The state of the active window is in its Buf; the
+ * other half of a split screen is kept here. */
+typedef struct {
+    Pos  c, an;
+    bool sel, mark, follow;
+    int  want, top, topx, left;
+} View;
+
+static bool split;
+static int  active;     /* 0 upper window, 1 lower */
+static View other;      /* the window that is not active */
+static Buf *other_buf;  /* its file */
+
+static View view_get(const Buf *b)
+{
+    return (View){b->c, b->an, b->sel, b->mark, b->follow, b->want, b->top, b->topx, b->left};
+}
+
+static void view_set(Buf *b, View v)
+{
+    b->c = v.c, b->an = v.an;
+    b->sel = v.sel, b->mark = v.mark, b->follow = v.follow;
+    b->want = v.want, b->top = v.top, b->topx = v.topx, b->left = v.left;
+}
 
 static int pos_cmp(Pos a, Pos b) { return a.y != b.y ? (a.y < b.y ? -1 : 1) : (a.x > b.x) - (a.x < b.x); }
 
@@ -359,9 +401,29 @@ static void line_set(Line *l, const char *s, size_t n, const char *t, size_t m)
     l->len = (uint32_t)(n + m);
 }
 
-static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
+/* Notes for the syntax colours that lines p.y to e.y were inserted or removed.
+ * hlv: the states of the lines before it are valid.  hld: the changed lines
+ * are before it.  hlmax: the states from hld to hlmax fit each other, so they
+ * are valid again as soon as one of them is recomputed and stays the same. */
+static void hl_note(Buf *b, int y, int ey, bool ins)
 {
-    b->hlv = imin(b->hlv, p.y);
+    int k = ey - y;
+    /* a recomputation that is not finished: line hlv may not fit hlv - 1 */
+    b->hld = b->hlv < b->hlmax ? imax(b->hld, b->hlv) : 0;
+    if (ins) {
+        b->hlmax += b->hlmax > y ? k : 0;
+        b->hld = imax(b->hld > y ? b->hld + k : 0, ey + 1);
+    } else {
+        b->hlmax = b->hlmax > ey ? b->hlmax - k : imin(b->hlmax, y);
+        b->hld = imax(b->hld > ey ? b->hld - k : 0, y + 1);
+    }
+    b->hlv = imin(b->hlv, y);
+}
+
+static void hl_reset(Buf *b) { b->hlv = b->hld = b->hlmax = 0; }
+
+static Pos insert_lines(Buf *b, Pos p, const char *s, size_t n)
+{
     Line *l = ln(b, p.y);
     const char *nl = n ? memchr(s, '\n', n) : NULL;
     if (!nl) {
@@ -395,9 +457,8 @@ static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
     return (Pos){p.y + k, (int)lastn};
 }
 
-static void raw_delete(Buf *b, Pos p, Pos e)
+static void delete_lines(Buf *b, Pos p, Pos e)
 {
-    b->hlv = imin(b->hlv, p.y);
     Line *l = ln(b, p.y);
     if (p.y == e.y) {
         line_room(l, l->len);
@@ -412,6 +473,56 @@ static void raw_delete(Buf *b, Pos p, Pos e)
         memcpy(l->s + p.x, m->s + e.x, tail);
     l->len = (uint32_t)((size_t)p.x + tail);
     lines_remove(b, p.y + 1, e.y - p.y);
+}
+
+/* Where a position goes when text is inserted from p to e, or deleted. */
+static void shift_insert(Pos *q, Pos p, Pos e)
+{
+    if (q->y == p.y && q->x > p.x)
+        *q = (Pos){e.y, e.x + q->x - p.x};
+    else if (q->y > p.y)
+        q->y += e.y - p.y;
+}
+
+static void shift_delete(Pos *q, Pos p, Pos e)
+{
+    if (pos_cmp(*q, p) <= 0)
+        return;
+    if (pos_cmp(*q, e) < 0)
+        *q = p;
+    else if (q->y == e.y)
+        *q = (Pos){p.y, p.x + q->x - e.x};
+    else
+        q->y -= e.y - p.y;
+}
+
+static void shift_view(View *v, void (*f)(Pos *, Pos, Pos), Pos p, Pos e)
+{
+    Pos t = {v->top, v->topx};
+    f(&v->c, p, e);
+    f(&v->an, p, e);
+    f(&t, p, e);
+    v->top = t.y;
+    v->topx = t.x;
+}
+
+static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
+{
+    Pos e = insert_lines(b, p, s, n);
+    hl_note(b, p.y, e.y, true);
+    b->changes++;
+    if (split && other_buf == b)
+        shift_view(&other, shift_insert, p, e);
+    return e;
+}
+
+static void raw_delete(Buf *b, Pos p, Pos e)
+{
+    delete_lines(b, p, e);
+    hl_note(b, p.y, e.y, false);
+    b->changes++;
+    if (split && other_buf == b)
+        shift_view(&other, shift_delete, p, e);
 }
 
 static char *get_range(const Buf *b, Pos p, Pos e, size_t *len)
@@ -515,6 +626,7 @@ static Pos ed_insert(Buf *b, Pos p, const char *s, size_t n, int kind)
 {
     if (!n)
         return p;
+    b->tail = false; /* editing ends following */
     Op *o = joinable(b, kind);
     if (o && o->ins && o->p.y == p.y && o->p.x + (int)o->len == p.x && !memchr(s, '\n', n) &&
         !memchr(o->s, '\n', o->len) && !(o->s[o->len - 1] == ' ' && s[0] != ' ')) {
@@ -532,6 +644,7 @@ static void ed_delete(Buf *b, Pos p, Pos e, int kind)
 {
     if (pos_cmp(p, e) >= 0)
         return;
+    b->tail = false;
     size_t n;
     char *s = get_range(b, p, e, &n);
     Op *o = joinable(b, kind);
@@ -611,13 +724,14 @@ static void buf_free(Buf *b)
     free(b->a);
     free(b->blob);
     free(b->path);
+    free(b->abs);
     free(b);
 }
 
 /* ---- 5 colours -------------------------------------------------------- */
 
 enum {
-    A_TEXT, A_SEL, A_BORDER, A_TITLE, A_BAR, A_THUMB, A_NUM, A_CTRL,
+    A_TEXT, A_SEL, A_BORDER, A_TITLE, A_BAR, A_THUMB, A_NUM, A_CTRL, A_MATCH, A_BRACKET,
     H_COMMENT, H_STRING, H_NUMBER, H_KEYWORD, H_KEY, H_PRE,
     A_MENU, A_MHOT, A_MSEL, A_MSELHOT, A_MOFF,
     A_DLG, A_DLGHOT, A_FIELD, A_FSEL, A_BTN, A_BTNF, A_LIST, A_LDIR, A_LSEL,
@@ -665,7 +779,7 @@ static const uint8_t THEME[3][A_COUNT][2] = {
         [A_FIELD] = {WHITE, BLUE},     [A_FSEL] = {BLACK, CYAN},      [A_BTN] = {BLACK, LGRAY},
         [A_BTNF] = {WHITE, BLACK},     [A_LIST] = {BLACK, LGRAY},     [A_LDIR] = {BLUE, LGRAY},
         [A_LSEL] = {BLACK, CYAN},      [A_STATUS] = {BLACK, CYAN},    [A_SHADOW] = {DGRAY, BLACK},
-        [A_ERR] = {WHITE, RED},
+        [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, YELLOW},   [A_BRACKET] = {BLACK, LGREEN},
     },
     { /* dark */
         [A_TEXT] = {MIST, INK},        [A_SEL] = {WHITE, SLATE},      [A_BORDER] = {SMOKE, INK},
@@ -678,7 +792,7 @@ static const uint8_t THEME[3][A_COUNT][2] = {
         [A_FIELD] = {WHITE, INK},      [A_FSEL] = {WHITE, SLATE},     [A_BTN] = {MIST, PANEL},
         [A_BTNF] = {WHITE, SLATE},     [A_LIST] = {MIST, PANEL},      [A_LDIR] = {SKY, PANEL},
         [A_LSEL] = {WHITE, SLATE},     [A_STATUS] = {MIST, PANEL},    [A_SHADOW] = {DGRAY, BLACK},
-        [A_ERR] = {WHITE, RED},
+        [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, SAND},     [A_BRACKET] = {BLACK, LEAF},
     },
     { /* light */
         [A_TEXT] = {TEXT, PAPER},      [A_SEL] = {BLACK, PALE},       [A_BORDER] = {STONE, PAPER},
@@ -691,14 +805,15 @@ static const uint8_t THEME[3][A_COUNT][2] = {
         [A_FIELD] = {BLACK, PAPER},    [A_FSEL] = {WHITE, NAVY},      [A_BTN] = {BLACK, SILVER},
         [A_BTNF] = {WHITE, NAVY},      [A_LIST] = {BLACK, SILVER},    [A_LDIR] = {NAVY, SILVER},
         [A_LSEL] = {WHITE, NAVY},      [A_STATUS] = {BLACK, SILVER},  [A_SHADOW] = {DGRAY, BLACK},
-        [A_ERR] = {WHITE, RED},
+        [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, YELLOW},   [A_BRACKET] = {BLACK, LGREEN},
     },
 };
 
 static struct {
     int  theme, tab;
-    bool numbers, syntax, spaces, indent;
-} cfg = {0, 8, false, true, false, true};
+    bool numbers, syntax, spaces, indent, wrap, history;
+    int  backup; /* seconds, 0: off */
+} cfg = {1, 8, false, true, false, true, false, true, 30};
 
 static int  color_mode = CM_256;
 static bool ascii_only, use_mouse = true;
@@ -727,9 +842,9 @@ static void colors_init(void)
             case A_SEL: case A_TITLE: case A_MENU: case A_MOFF: case A_STATUS: case A_FSEL:
             case A_BTNF: case A_LSEL: case A_CTRL: m = "0;7"; break;
             case A_MHOT: m = "0;4;7"; break;
-            case A_DLGHOT: case A_FIELD: m = "0;4"; break;
+            case A_DLGHOT: case A_FIELD: case A_MATCH: m = "0;4"; break;
             case A_MSEL: case H_KEYWORD: case A_LDIR: m = "0;1"; break;
-            case A_MSELHOT: m = "0;1;4"; break;
+            case A_MSELHOT: case A_BRACKET: m = "0;1;4"; break;
             case A_ERR: m = "0;1;7"; break;
             default: break;
             }
@@ -753,7 +868,10 @@ static struct termios tio_saved;
 static volatile sig_atomic_t tty_active, got_winch, got_hup;
 static bool   term_linux, in_tmux, in_screen;
 static int    curx = -1, cury; /* where the cursor should be, -1: hidden */
-static int    scroll_top, scroll_bot, scroll_by; /* hint for screen_flush */
+static struct {
+    int top, bot, by;
+} scroll_hint[2]; /* for screen_flush: rows that moved, one for each window */
+static int    shown_x = -2, shown_y = -2, shown_shape = -1;
 static bool   overwrite;
 
 static const char LEAVE[] = "\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[r\x1b[?7h\x1b[?25h\x1b[?1049l";
@@ -808,7 +926,7 @@ static void screen_size(void)
     back = xrealloc(back, (size_t)(W * H) * sizeof *back);
     front = xrealloc(front, (size_t)(W * H) * sizeof *front);
     front_invalidate();
-    scroll_by = 0;
+    scroll_hint[0].by = scroll_hint[1].by = 0;
     str_puts(&out, "\x1b[0m\x1b[2J");
 }
 
@@ -824,6 +942,8 @@ static void term_start(void)
     t.c_cc[VTIME] = 0;
     tcsetattr(tty_in, TCSANOW, &t);
     tty_active = 1;
+    shown_x = shown_y = -2;
+    shown_shape = -1;
     /* alternate screen, no line wrap, normal cursor keys, bracketed paste */
     str_puts(&out, "\x1b[?1049h\x1b[?7l\x1b[?1l\x1b[?2004h");
     if (use_mouse)
@@ -941,10 +1061,10 @@ static bool cell_eq(const Cell *a, const Cell *b)
 
 /* Let the terminal scroll the text area itself: one short sequence instead of
  * sending every line again. */
-static void screen_scroll(void)
+static void screen_scroll(int k)
 {
-    int t = scroll_top, e = scroll_bot, d = scroll_by, h = e - t + 1;
-    scroll_by = 0;
+    int t = scroll_hint[k].top, e = scroll_hint[k].bot, d = scroll_hint[k].by, h = e - t + 1;
+    scroll_hint[k].by = 0;
     if (!d || abs(d) > h / 2 || t < 0 || e >= H)
         return;
     str_puts(&out, "\x1b[0m");
@@ -965,11 +1085,11 @@ static void screen_scroll(void)
 
 static void screen_flush(void)
 {
-    static int shown_x = -2, shown_y = -2, shown_shape = -1;
     size_t start = out.n;
     str_puts(&out, "\x1b[?25l");
     size_t head = out.n;
-    screen_scroll();
+    screen_scroll(0);
+    screen_scroll(1);
     int at = -1, px = -1, py = -1;
     for (int y = 0; y < H; y++) {
         Cell *b = back + y * W, *f = front + y * W;
@@ -1040,7 +1160,7 @@ static void screen_flush(void)
 
 enum {
     K_NONE = 0x200000, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_DEL,
-    K_BTAB, K_ENTER, K_ESC, K_BS, K_MOUSE, K_PASTE, K_PASTE_END, K_RESIZE,
+    K_BTAB, K_ENTER, K_ESC, K_BS, K_MOUSE, K_PASTE, K_PASTE_END, K_RESIZE, K_TICK,
     K_F1, K_F2, K_F3, K_F4, K_F5, K_F6, K_F7, K_F8, K_F9, K_F10, K_F11, K_F12, K_F13
 };
 enum { SHIFT = 1, ALT = 2, CTRL = 4 };
@@ -1281,6 +1401,12 @@ static int64_t now_ms(void)
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/* work for quiet moments, see section 9 */
+static bool in_editor; /* no menu or dialog is open */
+static int  idle_wait(void);
+static void backup_run(void);
+static bool watch_files(void);
+
 static void get_event(Ev *e)
 {
     static int64_t last_ms;
@@ -1293,6 +1419,7 @@ static void get_event(Ev *e)
             *e = (Ev){.key = K_RESIZE};
             return;
         }
+        backup_run();
         if (input_pending()) {
             int n = decode(ib + ipos, iend - ipos, flush, e);
             flush = false;
@@ -1313,8 +1440,9 @@ static void get_event(Ev *e)
                 return;
             }
             flush = input_wait(100) == 0; /* a lone Esc, or the rest is on its way */
-        } else {
-            input_wait(-1);
+        } else if (input_wait(idle_wait()) == 0 && in_editor && watch_files()) {
+            *e = (Ev){.key = K_TICK};
+            return;
         }
     }
 }
@@ -1685,7 +1813,9 @@ static Buf *cur(void) { return bufs[curbuf]; }
 
 static Buf *buf_new(void)
 {
+    static int ids;
     Buf *b = xcalloc(1, sizeof *b);
+    b->id = ++ids;
     b->want = -1;
     b->follow = true;
     b->spaces = cfg.spaces;
@@ -1694,9 +1824,26 @@ static Buf *buf_new(void)
     return b;
 }
 
+static void buf_set_path(Buf *b, const char *path)
+{
+    char *p = xstrdup(path), *r = realpath(path, NULL), d[PATH_MAX];
+    if (!r) {
+        size_t n = strlen(path) + sizeof d + 2;
+        r = xmalloc(n);
+        if (path[0] == '/' || !getcwd(d, sizeof d))
+            d[0] = 0;
+        snprintf(r, n, "%s%s%s", d, d[0] ? "/" : "", path);
+    }
+    free(b->path);
+    free(b->abs);
+    b->path = p;
+    b->abs = r;
+}
+
 static void buf_stat(Buf *b, const struct stat *st)
 {
     b->exists = true;
+    b->seen_set = b->told = false;
     b->dev = st->st_dev;
     b->ino = st->st_ino;
     b->size = st->st_size;
@@ -1761,8 +1908,9 @@ static void detect_indent(Buf *b)
         b->step = 2;
 }
 
-/* Splits data into lines; takes ownership of it. */
-static bool buf_fill(Buf *b, char *s, size_t n)
+/* Splits data into lines; takes ownership of it.  `plain`: it is our own UTF-8
+ * text, so there is nothing to detect. */
+static bool buf_fill(Buf *b, char *s, size_t n, bool plain)
 {
     /* Text without any valid UTF-8 letters but with other bytes is Latin-1. */
     size_t bad = 0, multi = 0;
@@ -1778,7 +1926,7 @@ static bool buf_fill(Buf *b, char *s, size_t n)
         multi += l > 1;
         i += (size_t)l;
     }
-    if (bad && !multi) {
+    if (bad && !multi && !plain) {
         char *t = xmalloc(n + bad);
         size_t o = 0;
         for (size_t i = 0; i < n; i++)
@@ -1798,7 +1946,7 @@ static bool buf_fill(Buf *b, char *s, size_t n)
         errno = EFBIG;
         return false;
     }
-    b->crlf = lines > 1 && crlf == lines - 1;
+    b->crlf = !plain && lines > 1 && crlf == lines - 1;
     lines_insert(b, 0, (int)lines - 1);
     const char *p = s, *e = s + n;
     for (int i = 0; i < b->n; i++) {
@@ -1829,7 +1977,7 @@ static Buf *buf_load(const char *path)
     if (fd < 0 && errno != ENOENT)
         return NULL;
     Buf *b = buf_new();
-    b->path = xstrdup(path);
+    buf_set_path(b, path);
     if (fd >= 0) {
         char *s = NULL;
         size_t n = 0;
@@ -1842,13 +1990,15 @@ static Buf *buf_load(const char *path)
         int e = errno;
         close(fd);
         errno = e;
-        if (!ok || !buf_fill(b, s, n)) {
+        if (!ok || !buf_fill(b, s, n, false)) {
             e = errno;
             buf_free(b);
             errno = e;
             return NULL;
         }
         buf_stat(b, &st);
+        if (st.st_size)
+            b->size = (off_t)n; /* a log can grow while it is read */
         b->readonly = access(path, W_OK) != 0;
     }
     b->lang = lang_find(b);
@@ -2002,8 +2152,102 @@ static bool buf_save(Buf *b, const char *path)
     return true;
 }
 
-/* The connection was lost or the program is being stopped: keep unsaved work
- * in NAME.save. */
+/* ~/.local/state/dcedit/NAME: backups and the list of recent files */
+static bool state_path(char *p, size_t cap, const char *name, bool make)
+{
+    const char *x = getenv("XDG_STATE_HOME"), *h = getenv("HOME");
+    char d[PATH_MAX - 300];
+    int n;
+    if (x && *x) {
+        n = snprintf(d, sizeof d, "%s", x);
+    } else if (h && *h) {
+        if (make && snprintf(d, sizeof d, "%s/.local", h) < (int)sizeof d)
+            mkdir(d, 0700);
+        n = snprintf(d, sizeof d, "%s/.local/state", h);
+    } else {
+        return false;
+    }
+    if (n >= (int)sizeof d)
+        return false;
+    if (make)
+        mkdir(d, 0700);
+    snprintf(p, cap, "%s/dcedit", d);
+    if (make)
+        mkdir(p, 0700);
+    n = snprintf(p, cap, "%s/dcedit/%s", d, name);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Backups.  Changed text is written to the state directory every 30 seconds
+ * and when the connection is lost.  The name starts with a hash of the path, so
+ * that the backups of a file are found when it is opened again. */
+
+static uint64_t path_hash(const Buf *b)
+{
+    uint64_t h = 14695981039346656037ull; /* FNV-1a */
+    for (const char *s = b->abs; s && *s; s++)
+        h = (h ^ (unsigned char)*s) * 1099511628211ull;
+    return b->abs ? h : 0;
+}
+
+static bool backup_write(Buf *b) /* does not allocate memory */
+{
+    char p[PATH_MAX], t[PATH_MAX + 8], h[PATH_MAX + 100];
+    if (!b->bak[0])
+        snprintf(b->bak, sizeof b->bak, "%016llx-%d-%d-%.100s.bak", (unsigned long long)path_hash(b), (int)getpid(),
+                 b->id, b->path ? base_name(b->path) : "untitled");
+    if (!state_path(p, sizeof p, b->bak, true))
+        return false;
+    snprintf(t, sizeof t, "%s.tmp", p);
+    int fd = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return false;
+    int n = snprintf(h, sizeof h, "dcedit-backup 1\nlatin1 %d\ncrlf %d\npath %s\n", b->latin1, b->crlf,
+                     b->abs ? b->abs : "");
+    Buf plain = *b;
+    plain.latin1 = plain.crlf = false;
+    bool ok = n < (int)sizeof h && write_all(fd, h, (size_t)n) && buf_write(&plain, fd);
+    ok = close(fd) == 0 && ok && rename(t, p) == 0;
+    if (!ok)
+        unlink(t);
+    return ok;
+}
+
+static void backup_remove(Buf *b)
+{
+    char p[PATH_MAX];
+    if (b->bak[0] && state_path(p, sizeof p, b->bak, false))
+        unlink(p);
+    b->bak[0] = 0;
+    b->bak_due = 0;
+    b->bak_changes = b->changes;
+}
+
+static void backup_run(void)
+{
+    for (int i = 0; i < nbuf; i++) {
+        Buf *b = bufs[i];
+        if (!is_dirty(b)) {
+            if (b->bak[0])
+                backup_remove(b);
+            b->bak_due = 0;
+        } else if (cfg.backup && b->changes != b->bak_changes) {
+            int64_t t = now_ms();
+            if (!b->bak_due) {
+                b->bak_due = t + imax(b->bak_wait, cfg.backup * 1000);
+            } else if (t >= b->bak_due) {
+                backup_write(b);
+                b->bak_changes = b->changes;
+                b->bak_due = 0;
+                b->bak_wait = (int)(now_ms() - t) * 100; /* large files less often */
+            }
+        }
+    }
+}
+
+/* The connection was lost or the program is being stopped: keep unsaved work.
+ * Returns the number of files; `where` is the last one that had to go to
+ * NAME.save because there is no state directory. */
 static int rescue(char *where, size_t cap)
 {
     int count = 0;
@@ -2011,7 +2255,10 @@ static int rescue(char *where, size_t cap)
         Buf *b = bufs[i];
         if (!is_dirty(b))
             continue;
-        const char *home = getenv("HOME");
+        if (backup_write(b)) {
+            count++;
+            continue;
+        }
         char p[PATH_MAX];
         int fd = -1;
         for (int k = 0; k < 200 && fd < 0; k++) {
@@ -2021,8 +2268,7 @@ static int rescue(char *where, size_t cap)
             if (b->path && k < 100)
                 snprintf(p, sizeof p, "%s.save%s", b->path, num);
             else /* untitled, or the directory cannot be written to */
-                snprintf(p, sizeof p, "%s/%s.save%s", home ? home : "/tmp", b->path ? base_name(b->path) : "dcedit",
-                         num);
+                snprintf(p, sizeof p, "/tmp/%.200s.save%s", b->path ? base_name(b->path) : "dcedit", num);
             fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
             if (fd < 0 && errno != EEXIST && k < 100)
                 k = 99;
@@ -2032,7 +2278,6 @@ static int rescue(char *where, size_t cap)
         if (b->latin1 && !fits_latin1(b))
             b->latin1 = false;
         if (buf_write(b, fd)) {
-            fsync(fd);
             count++;
             snprintf(where, cap, "%s", p);
         }
@@ -2041,13 +2286,20 @@ static int rescue(char *where, size_t cap)
     return count;
 }
 
+static void rescue_report(int n, const char *p)
+{
+    if (n && p[0])
+        fprintf(stderr, "dcedit: unsaved changes were kept in %s\n", p);
+    else if (n)
+        fprintf(stderr, "dcedit: unsaved changes were kept; open the file again to get them back\n");
+}
+
 static void hangup(void)
 {
     char p[PATH_MAX] = "";
     int n = rescue(p, sizeof p);
     term_restore();
-    if (n)
-        fprintf(stderr, "dcedit: unsaved changes were kept in %s%s\n", p, n > 1 ? " and other .save files" : "");
+    rescue_report(n, p);
     _exit(1);
 }
 
@@ -2062,8 +2314,7 @@ static void die(const char *why)
     }
     term_restore();
     fprintf(stderr, "dcedit: %s\n", why);
-    if (n)
-        fprintf(stderr, "dcedit: unsaved changes were kept in %s\n", p);
+    rescue_report(n, p);
     _exit(1);
 }
 
@@ -2106,7 +2357,7 @@ static void config_load(void)
             continue;
         bool on = !strcmp(v, "on");
         if (!strcmp(k, "theme"))
-            cfg.theme = imax(theme_find(v), 0);
+            cfg.theme = theme_find(v) < 0 ? cfg.theme : theme_find(v);
         else if (!strcmp(k, "tab"))
             cfg.tab = clamp(atoi(v), 1, 16);
         else if (!strcmp(k, "numbers"))
@@ -2117,6 +2368,12 @@ static void config_load(void)
             cfg.spaces = on;
         else if (!strcmp(k, "indent"))
             cfg.indent = on;
+        else if (!strcmp(k, "wrap"))
+            cfg.wrap = on;
+        else if (!strcmp(k, "history"))
+            cfg.history = on;
+        else if (!strcmp(k, "backup"))
+            cfg.backup = clamp(atoi(v), 0, 3600);
     }
     fclose(f);
 }
@@ -2128,10 +2385,87 @@ static void config_save(void)
     if (!f)
         return;
     fprintf(f, "# dcedit settings, written by the Options and View menus\n"
-               "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\n",
+               "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\nwrap = %s\n"
+               "# remember recent files and the place in them\nhistory = %s\n"
+               "# seconds between automatic backups of unsaved text, 0 = off\nbackup = %d\n",
             THEME_NAME[cfg.theme], cfg.tab, cfg.numbers ? "on" : "off", cfg.syntax ? "on" : "off",
-            cfg.spaces ? "on" : "off", cfg.indent ? "on" : "off");
+            cfg.spaces ? "on" : "off", cfg.indent ? "on" : "off", cfg.wrap ? "on" : "off",
+            cfg.history ? "on" : "off", cfg.backup);
     fclose(f);
+}
+
+/* recent files, newest first: "LINE BYTE PATH" */
+#define HISTORY 50
+static struct {
+    int   line, x;
+    char *path;
+} hist[HISTORY];
+static int nhist;
+
+static void history_drop(int i)
+{
+    free(hist[i].path);
+    memmove(hist + i, hist + i + 1, (size_t)(nhist - i - 1) * sizeof *hist);
+    nhist--;
+}
+
+static void history_load(void)
+{
+    char p[PATH_MAX], l[PATH_MAX + 40];
+    FILE *f = cfg.history && state_path(p, sizeof p, "recent", false) ? fopen(p, "re") : NULL;
+    if (!f)
+        return;
+    while (nhist)
+        history_drop(nhist - 1);
+    while (nhist < HISTORY && fgets(l, sizeof l, f)) {
+        int line, x, at = 0;
+        l[strcspn(l, "\n")] = 0;
+        if (sscanf(l, "%d %d %n", &line, &x, &at) < 2 || l[at] != '/')
+            continue;
+        hist[nhist].line = line;
+        hist[nhist].x = x;
+        hist[nhist++].path = xstrdup(l + at);
+    }
+    fclose(f);
+}
+
+static int history_find(const Buf *b)
+{
+    for (int i = 0; b->abs && i < nhist; i++)
+        if (!strcmp(hist[i].path, b->abs))
+            return i;
+    return -1;
+}
+
+/* Puts the file and the place of the cursor first in the list. */
+static void history_note(const Buf *b)
+{
+    char p[PATH_MAX], t[PATH_MAX + 8];
+    if (!cfg.history || !b->exists || !b->abs || strchr(b->abs, '\n') || strstr(b->abs, "/.git/") ||
+        !strncmp(b->abs, "/proc/", 6) || !strncmp(b->abs, "/dev/", 5))
+        return;
+    history_load(); /* another dcedit may have changed it */
+    int i = history_find(b);
+    if (i >= 0)
+        history_drop(i);
+    if (nhist == HISTORY)
+        history_drop(nhist - 1);
+    memmove(hist + 1, hist, (size_t)nhist * sizeof *hist);
+    nhist++;
+    hist[0].line = b->c.y;
+    hist[0].x = b->c.x;
+    hist[0].path = xstrdup(b->abs);
+    if (!state_path(p, sizeof p, "recent", true))
+        return;
+    snprintf(t, sizeof t, "%s.%d", p, (int)getpid());
+    int fd = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f)
+        return;
+    for (i = 0; i < nhist; i++)
+        fprintf(f, "%d %d %s\n", hist[i].line, hist[i].x, hist[i].path);
+    if (fclose(f) != 0 || rename(t, p) != 0)
+        unlink(t);
 }
 
 /* ---- 10 drawing ------------------------------------------------------- */
@@ -2149,6 +2483,223 @@ static void say(bool bad, const char *f, ...)
     message_bad = bad;
 }
 
+/* Makes the text of b that of n as one undoable change of the part that
+ * differs.  Returns false if the text is the same. */
+static bool buf_adopt(Buf *b, const Buf *n)
+{
+    int max = imin(b->n, n->n), pre = 0, suf = 0;
+    const Line *l, *m;
+    while (pre < max && (l = ln(b, pre), m = ln(n, pre), l->len == m->len) && (!l->len || !memcmp(l->s, m->s, l->len)))
+        pre++;
+    if (pre == b->n && pre == n->n)
+        return false;
+    while (suf < max - pre && (l = ln(b, b->n - 1 - suf), m = ln(n, n->n - 1 - suf), l->len == m->len) &&
+           (!l->len || !memcmp(l->s, m->s, l->len)))
+        suf++;
+    Pos s = {0, 0}, e, f; /* s..e in b becomes s..f of n */
+    if (pre) {
+        s = (Pos){pre - 1, (int)ln(b, pre - 1)->len};
+        e = (Pos){b->n - suf - 1, (int)ln(b, b->n - suf - 1)->len};
+        f = (Pos){n->n - suf - 1, (int)ln(n, n->n - suf - 1)->len};
+    } else if (suf) {
+        e = (Pos){b->n - suf, 0};
+        f = (Pos){n->n - suf, 0};
+    } else {
+        e = (Pos){b->n - 1, (int)ln(b, b->n - 1)->len};
+        f = (Pos){n->n - 1, (int)ln(n, n->n - 1)->len};
+    }
+    size_t len;
+    char *t = get_range(n, s, f, &len);
+    View v = view_get(b);
+    group_begin(b);
+    ed_delete(b, s, e, JOIN_NONE);
+    Pos end = ed_insert(b, s, t, len, JOIN_NONE);
+    group_end(b);
+    free(t);
+    int keep = v.c.y; /* a line that was replaced keeps its number */
+    bool inside = pos_cmp(v.c, s) > 0 && pos_cmp(v.c, e) < 0;
+    shift_view(&v, shift_delete, s, e);
+    shift_view(&v, shift_insert, s, end);
+    if (inside)
+        v.c = (Pos){clamp(keep, s.y, end.y), 0};
+    l = ln(b, v.c.y);
+    v.c.x = inside ? imin(b->c.x, (int)l->len) : v.c.x;
+    while (v.c.x > 0 && v.c.x < (int)l->len && (l->s[v.c.x] & 0xc0) == 0x80)
+        v.c.x--;
+    v.sel = v.mark = false;
+    view_set(b, v);
+    return true;
+}
+
+static void to_end(Pos *c, const Buf *b) { *c = (Pos){b->n - 1, (int)ln(b, b->n - 1)->len}; }
+
+/* Reads the file again.  Returns 1 changed, 0 the same text, -1 failed. */
+static int buf_reload(Buf *b)
+{
+    Buf *n = buf_load(b->path);
+    if (!n || !n->exists) {
+        buf_free(n);
+        return -1;
+    }
+    bool tail = b->tail;
+    int changed = buf_adopt(b, n);
+    b->crlf = n->crlf;
+    b->latin1 = n->latin1;
+    b->readonly = n->readonly;
+    b->exists = true;
+    b->seen_set = b->told = false;
+    b->dev = n->dev, b->ino = n->ino;
+    b->size = n->size;
+    b->mtime = n->mtime;
+    b->meta_dirty = false;
+    b->saved = b->upos;
+    b->tail = tail;
+    buf_free(n);
+    return changed;
+}
+
+static bool disk_differs(const Buf *b, const struct stat *st)
+{
+    if (!st->st_size && !b->size) /* files of /proc always look new */
+        return false;
+    return st->st_size != b->size || st->st_mtim.tv_sec != b->mtime.tv_sec || st->st_mtim.tv_nsec != b->mtime.tv_nsec ||
+           st->st_ino != b->ino || st->st_dev != b->dev;
+}
+
+/* Follows a growing file. */
+static bool tail_check(Buf *b)
+{
+    struct stat st;
+    if (stat(b->path, &st) != 0 || !disk_differs(b, &st))
+        return false;
+    if (st.st_dev == b->dev && st.st_ino == b->ino && st.st_size == b->size) {
+        b->mtime = st.st_mtim; /* more was read the last time than stat had seen */
+        return false;
+    }
+    bool end = b->c.y == b->n - 1, other_end = split && other_buf == b && other.c.y == b->n - 1;
+    if (st.st_dev != b->dev || st.st_ino != b->ino || st.st_size < b->size) {
+        if (buf_reload(b) < 1) /* replaced or cut short, such as by logrotate */
+            return false;
+    } else {
+        char *s = NULL;
+        size_t n = 0, o = 0;
+        int fd = open(b->path, O_RDONLY | O_CLOEXEC);
+        bool ok = fd >= 0 && lseek(fd, b->size, SEEK_SET) == b->size && read_all(fd, (size_t)(st.st_size - b->size), &s, &n);
+        if (fd >= 0)
+            close(fd);
+        if (!ok || !n) {
+            free(s);
+            return false;
+        }
+        b->size += (off_t)n;
+        b->mtime = st.st_mtim;
+        if (b->latin1) {
+            char *t = xmalloc(2 * n);
+            for (size_t i = 0; i < n; i++)
+                o += (size_t)enc((unsigned char)s[i], t + o);
+            free(s);
+            s = t;
+            n = o;
+        }
+        if (b->crlf) { /* the CR of a line break can be in the previous part */
+            Line *l = ln(b, b->n - 1);
+            if (s[0] == '\n' && l->len && l->s[l->len - 1] == '\r')
+                raw_delete(b, (Pos){b->n - 1, (int)l->len - 1}, (Pos){b->n - 1, (int)l->len});
+            o = 0;
+            for (size_t i = 0; i < n; i++)
+                if (!(s[i] == '\r' && i + 1 < n && s[i + 1] == '\n'))
+                    s[o++] = s[i];
+            n = o;
+        }
+        Pos p;
+        to_end(&p, b);
+        raw_insert(b, p, s, n);
+        free(s);
+    }
+    if (end) {
+        to_end(&b->c, b);
+        b->sel = false;
+        b->follow = true;
+    }
+    if (other_end) {
+        to_end(&other.c, b);
+        other.sel = false;
+        other.follow = true;
+    }
+    return true;
+}
+
+/* Notices changes by other programs.  A file without unsaved changes is read
+ * again once it has stayed the same for a moment. */
+static bool disk_check(Buf *b)
+{
+    struct stat st;
+    if (stat(b->path, &st) != 0) {
+        if (b->told || errno != ENOENT)
+            return false;
+        b->told = true;
+        say(true, "%.150s was deleted by another program. Ctrl+S writes it again.", base_name(b->path));
+        return true;
+    }
+    if (!S_ISREG(st.st_mode) || !disk_differs(b, &st)) {
+        b->seen_set = b->told = false;
+        return false;
+    }
+    if (!b->seen_set || b->seen_size != st.st_size || b->seen.tv_sec != st.st_mtim.tv_sec ||
+        b->seen.tv_nsec != st.st_mtim.tv_nsec) {
+        b->seen_set = true;
+        b->seen_size = st.st_size;
+        b->seen = st.st_mtim;
+        return false;
+    }
+    if (is_dirty(b)) {
+        if (b->told)
+            return false;
+        b->told = true;
+        say(true, "%.100s was changed by another program. File, Reload shows the new text.", base_name(b->path));
+        return true;
+    }
+    if (buf_reload(b) < 1)
+        return false;
+    say(false, "%.100s was changed by another program and read again.", base_name(b->path));
+    return true;
+}
+
+static bool visible(const Buf *b) { return b == cur() || (split && other_buf == b); }
+
+static bool watch_files(void)
+{
+    bool any = false;
+    for (int i = 0; i < nbuf; i++) {
+        Buf *b = bufs[i];
+        if (!b->path || !b->exists)
+            continue;
+        if (b->tail)
+            any = tail_check(b) || any;
+        else if (visible(b))
+            any = disk_check(b) || any;
+    }
+    return any;
+}
+
+/* how long to wait for input, in ms; -1: no limit */
+static int idle_wait(void)
+{
+    int64_t t = -1;
+    for (int i = 0; i < nbuf; i++) {
+        const Buf *b = bufs[i];
+        if (b->bak_due) {
+            int64_t d = b->bak_due - now_ms();
+            d = d < 0 ? 0 : d;
+            t = t < 0 || d < t ? d : t;
+        }
+        int w = !in_editor || !b->path || !b->exists ? -1 : b->tail ? 300 : visible(b) ? 1000 : -1;
+        if (w >= 0 && (t < 0 || w < t))
+            t = w;
+    }
+    return (int)t;
+}
+
 static uint32_t glyph(uint32_t u, uint32_t a) { return ascii_only ? a : u; }
 
 static int gutter(const Buf *b)
@@ -2160,16 +2711,25 @@ static int gutter(const Buf *b)
     return w ? w + 1 : 0;
 }
 
+/* Windows.  All sizes are those of window `geo`, which is the active one
+ * except while the other one is being drawn. */
+static int geo;
+static int split_rows; /* height of the upper window, 0: half */
+
+static bool split_on(void) { return split && H >= 10; }
+static int upper_rows(void) { return clamp(split_rows ? split_rows : (H - 5) / 2, 2, H - 7); }
+static int text_y(void) { return split_on() && geo ? 3 + upper_rows() : 2; }
+static int text_h(void) { return !split_on() ? imax(H - 4, 1) : geo ? H - 5 - upper_rows() : upper_rows(); }
 static int text_x(const Buf *b) { return 1 + gutter(b); }
 static int text_w(const Buf *b) { return imax(W - 2 - gutter(b), 1); }
-static int text_h(void) { return imax(H - 4, 1); }
 
 static int advance(uint32_t c, int v) { return c == '\t' ? v + cfg.tab - v % cfg.tab : v + cwidth(c); }
 
-static int x_to_col(const Line *l, int x)
+/* column of byte x, counted from byte `from` */
+static int row_col(const Line *l, int from, int x)
 {
     int v = 0;
-    for (int i = 0; i < x && i < (int)l->len;) {
+    for (int i = from; i < x && i < (int)l->len;) {
         uint32_t c;
         i += dec(l->s + i, (int)l->len - i, &c);
         v = advance(c, v);
@@ -2177,18 +2737,171 @@ static int x_to_col(const Line *l, int x)
     return v;
 }
 
-static int col_to_x(const Line *l, int col)
+static int x_to_col(const Line *l, int x) { return row_col(l, 0, x); }
+
+static int row_x(const Line *l, int from, int to, int col)
 {
-    int v = 0, i = 0, n = (int)l->len;
-    while (i < n) {
+    int v = 0, i = from;
+    while (i < to) {
         uint32_t c;
-        dec(l->s + i, n - i, &c);
+        dec(l->s + i, to - i, &c);
         v = advance(c, v);
         if (v > col)
             break;
-        i = next_char(l->s, n, i);
+        i = next_char(l->s, (int)l->len, i);
     }
     return i;
+}
+
+/* Rows.  Without word wrap a row is a line.  With it a line has one or more
+ * rows, and a row is named by its line and the byte it starts at. */
+
+/* start of the next row of the same line, or -1 */
+static int row_end(const Buf *b, const Line *l, int x)
+{
+    if (!cfg.wrap)
+        return -1;
+    int w = imax(text_w(b) - 1, 4), v = 0, brk = -1, n = (int)l->len;
+    for (int i = x; i < n;) {
+        uint32_t c;
+        int k = dec(l->s + i, n - i, &c), nv = advance(c, v);
+        if (nv > w && i > x) {
+            if (c == ' ') /* a space may hang over the edge */
+                return i + 1 < n ? i + 1 : -1;
+            return brk > x ? brk : i;
+        }
+        v = nv;
+        i += k;
+        if (c == ' ' || c == '\t')
+            brk = i;
+    }
+    return -1;
+}
+
+/* start of the row that byte x is in */
+static int row_start(const Buf *b, int y, int x)
+{
+    static struct { /* the rows of the last long line */
+        int id, y, w, tab, n, cap;
+        uint32_t changes;
+        int *at;
+    } m;
+    const Line *l = ln(b, y);
+    int r = 0, e;
+    if (!cfg.wrap)
+        return 0;
+    if (l->len < 4000) {
+        while ((e = row_end(b, l, r)) >= 0 && e <= x)
+            r = e;
+        return r;
+    }
+    if (m.id != b->id || m.y != y || m.w != text_w(b) || m.tab != cfg.tab || m.changes != b->changes) {
+        m.id = b->id, m.y = y, m.w = text_w(b), m.tab = cfg.tab, m.changes = b->changes;
+        m.n = 0;
+        for (e = 0; e >= 0; e = row_end(b, l, e)) {
+            if (m.n == m.cap)
+                m.at = xrealloc(m.at, (size_t)(m.cap = m.cap * 2 + 256) * sizeof *m.at);
+            m.at[m.n++] = e;
+        }
+    }
+    int lo = 0, hi = m.n - 1;
+    while (lo < hi) {
+        int k = (lo + hi + 1) / 2;
+        if (m.at[k] <= x)
+            lo = k;
+        else
+            hi = k - 1;
+    }
+    return m.at[lo];
+}
+
+static bool row_next(const Buf *b, Pos *r)
+{
+    int e = row_end(b, ln(b, r->y), r->x);
+    if (e >= 0)
+        r->x = e;
+    else if (r->y < b->n - 1)
+        *r = (Pos){r->y + 1, 0};
+    else
+        return false;
+    return true;
+}
+
+static bool row_prev(const Buf *b, Pos *r)
+{
+    if (r->x > 0)
+        r->x = row_start(b, r->y, r->x - 1);
+    else if (r->y > 0)
+        *r = (Pos){r->y - 1, row_start(b, r->y - 1, (int)ln(b, r->y - 1)->len)};
+    else
+        return false;
+    return true;
+}
+
+static Pos cursor_row(const Buf *b) { return (Pos){b->c.y, row_start(b, b->c.y, b->c.x)}; }
+
+/* Rows from p to q, or limit + 1 (with its sign) if there are more. */
+static int row_distance(const Buf *b, Pos p, Pos q, int limit)
+{
+    int s = pos_cmp(p, q) <= 0 ? 1 : -1, n = 0;
+    if (!cfg.wrap)
+        return clamp(q.y - p.y, -limit - 1, limit + 1);
+    if (s < 0) {
+        Pos t = p;
+        p = q;
+        q = t;
+    }
+    while (n <= limit && pos_cmp(p, q) < 0 && row_next(b, &p))
+        n++;
+    return s * n;
+}
+
+/* the top row that shows the end of the file */
+static Pos last_top(const Buf *b)
+{
+    int h = text_h();
+    if (!cfg.wrap)
+        return (Pos){imax(b->n - h, 0), 0};
+    Pos r = {b->n - 1, row_start(b, b->n - 1, (int)ln(b, b->n - 1)->len)};
+    while (--h > 0 && row_prev(b, &r))
+        ;
+    return r;
+}
+
+/* The first visible row.  Editing can leave topx inside a row or past the end
+ * of the line until the next time the window is drawn. */
+static Pos top_row(const Buf *b)
+{
+    int y = clamp(b->top, 0, b->n - 1);
+    return (Pos){y, row_start(b, y, b->topx)};
+}
+
+static void scroll_rows(Buf *b, int d)
+{
+    Pos t = top_row(b), end = last_top(b);
+    if (!cfg.wrap)
+        t.y = clamp(t.y + d, 0, b->n - 1);
+    else
+        for (int i = abs(d); i > 0 && (d > 0 ? row_next(b, &t) : row_prev(b, &t)); i--)
+            ;
+    if (d > 0 && pos_cmp(t, end) > 0)
+        t = end;
+    b->top = t.y;
+    b->topx = t.x;
+}
+
+/* the place in the text under a place on the screen */
+static Pos screen_pos(const Buf *b, int mx, int my)
+{
+    Pos r = top_row(b);
+    int k = my - text_y();
+    if (k < 0)
+        row_prev(b, &r);
+    for (k = imin(k, text_h()); k > 0 && row_next(b, &r); k--)
+        ;
+    const Line *l = ln(b, r.y);
+    int e = row_end(b, l, r.x), x = row_x(l, r.x, e < 0 ? (int)l->len : e, imax(mx - text_x(b), 0) + b->left);
+    return (Pos){r.y, e >= 0 && x >= e ? prev_char(l->s, e) : x};
 }
 
 static bool has_sel(const Buf *b) { return b->sel && pos_cmp(b->an, b->c) != 0; }
@@ -2205,57 +2918,161 @@ static const char *title_of(const Buf *b) { return b->path ? b->path : "Untitled
 static void scroll_to_cursor(Buf *b)
 {
     int h = text_h(), w = text_w(b);
-    if (b->follow) {
-        if (b->c.y < b->top)
-            b->top = b->top - b->c.y > h ? b->c.y - h / 2 : b->c.y;
-        else if (b->c.y >= b->top + h)
-            b->top = b->c.y - b->top > 2 * h ? b->c.y - h / 2 : b->c.y - h + 1;
+    Pos t = top_row(b);
+    b->top = t.y;
+    b->topx = t.x;
+    if (cfg.wrap)
+        b->left = 0;
+    if (!b->follow)
+        return;
+    Pos r = cursor_row(b);
+    int d = row_distance(b, t, r, 2 * h);
+    if (d < 0 || d >= h) {
+        bool last = r.y == b->n - 1; /* the end of the file goes to the bottom, other far places to the middle */
+        int up = d < -h || (d > 2 * h && !last) ? h / 2 : d < 0 ? 0 : h - 1;
+        t = r;
+        while (up-- > 0 && row_prev(b, &t))
+            ;
+        b->top = t.y;
+        b->topx = t.x;
+    }
+    if (!cfg.wrap) {
         int v = x_to_col(ln(b, b->c.y), b->c.x);
         if (v < b->left)
             b->left = v < w ? 0 : v - w / 3;
         else if (v >= b->left + w)
             b->left = v - w * 2 / 3;
     }
-    b->top = clamp(b->top, 0, b->n - 1);
 }
 
-static void draw_line(const Buf *b, int y, int row)
+/* syntax states of the lines up to y */
+static bool hl_on(const Buf *b) { return cfg.syntax && b->lang && color_mode != CM_NONE; }
+
+static void hl_upto(Buf *b, int y)
+{
+    if (!hl_on(b) || !lang_states(b->lang))
+        return;
+    while (b->hlv <= y && b->hlv < b->n) {
+        int i = b->hlv++;
+        Line *l = ln(b, i);
+        uint32_t st = (uint32_t)hl_line(b->lang, l->s, (int)l->len, i ? ln(b, i - 1)->st : 0, NULL) & 15u;
+        if (i >= b->hld && i < b->hlmax && st == l->st)
+            b->hlv = b->hlmax;
+        l->st = st;
+        b->hlmax = imax(b->hlmax, b->hlv);
+    }
+}
+
+/* Finds the partner of the bracket at p.  Brackets in strings and comments do
+ * not pair with brackets in code. */
+static bool bracket_find(Buf *b, Pos p, int max, Pos *res)
+{
+    static const char PAIR[] = "()[]{}";
+    static uint8_t at[HL_MAX + 1];
+    const Line *l = ln(b, p.y);
+    const char *q = p.x >= 0 && p.x < (int)l->len && l->s[p.x] ? strchr(PAIR, l->s[p.x]) : NULL;
+    if (!q)
+        return false;
+    bool fwd = (q - PAIR) % 2 == 0;
+    char c = *q, want = fwd ? q[1] : q[-1];
+    int depth = 0, kind = -1;
+    hl_upto(b, p.y);
+    int st = p.y ? ln(b, p.y - 1)->st : 0;
+    for (int y = p.y; y >= 0 && y < b->n && max > 0; y += fwd ? 1 : -1, max--) {
+        l = ln(b, y);
+        int n = (int)l->len;
+        bool hl = hl_on(b) && n <= HL_MAX;
+        if (hl) {
+            int e = hl_line(b->lang, l->s, n, fwd ? st : y ? ln(b, y - 1)->st : 0, at);
+            st = fwd ? e : st;
+        }
+        for (int i = y == p.y ? p.x : fwd ? 0 : n - 1; fwd ? i < n : i >= 0; i += fwd ? 1 : -1) {
+            if (l->s[i] != c && l->s[i] != want)
+                continue;
+            int k = hl && (at[i] == H_COMMENT || at[i] == H_STRING);
+            if (kind < 0)
+                kind = k;
+            else if (k != kind)
+                continue;
+            depth += l->s[i] == c ? 1 : -1;
+            if (!depth) {
+                *res = (Pos){y, i};
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* the bracket at the cursor or just before it */
+static bool bracket_at_cursor(Buf *b, int max, Pos *p, Pos *q)
+{
+    *p = b->c;
+    if (bracket_find(b, *p, max, q))
+        return true;
+    p->x--;
+    return bracket_find(b, *p, max, q);
+}
+
+/* search matches of one line, see section 12 */
+static bool show_matches;
+static int (*match)[2], nmatch;
+static void line_matches(const Line *l);
+
+static Pos  bracket[2];
+static bool have_bracket;
+
+/* Draws bytes x..e of line y.  `first`: the line was not the last one drawn. */
+static void draw_row(const Buf *b, int y, int x, int e, bool last, int row, bool first)
 {
     static uint8_t at[HL_MAX + 1];
     const Line *l = ln(b, y);
-    int n = (int)l->len, x0 = text_x(b), w = text_w(b), v = 0;
-    bool hl = cfg.syntax && b->lang && n <= HL_MAX && color_mode != CM_NONE;
-    if (hl)
-        hl_line(b->lang, l->s, n, y ? ln(b, y - 1)->st : 0, at);
+    int n = (int)l->len, x0 = text_x(b), w = text_w(b), v = 0, m = 0;
+    bool hl = hl_on(b) && n <= HL_MAX;
+    if (first) {
+        if (hl)
+            hl_line(b->lang, l->s, n, y ? ln(b, y - 1)->st : 0, at);
+        nmatch = 0;
+        if (show_matches)
+            line_matches(l);
+    }
     int s0 = -1, s1 = -1;
     if (has_sel(b)) {
-        Pos s, e;
-        sel_range(b, &s, &e);
-        if (y >= s.y && y <= e.y) {
+        Pos s, t;
+        sel_range(b, &s, &t);
+        if (y >= s.y && y <= t.y) {
             s0 = y == s.y ? s.x : 0;
-            s1 = y == e.y ? e.x : INT_MAX;
+            s1 = y == t.y ? t.x : INT_MAX;
         }
     }
-    for (int i = 0; i < n && v < b->left + w;) {
+    for (int i = x; i < e && v < b->left + w;) {
         uint32_t c;
         int l1 = dec(l->s + i, n - i, &c), v2 = advance(c, v);
         bool sel = i >= s0 && i < s1;
-        int a = sel ? A_SEL : hl ? at[i] : A_TEXT;
+        while (m < nmatch && match[m][1] <= i)
+            m++;
+        int a = hl ? at[i] : A_TEXT, special = A_CTRL;
+        if (sel)
+            a = special = A_SEL;
+        else if (have_bracket && ((bracket[0].y == y && bracket[0].x == i) || (bracket[1].y == y && bracket[1].x == i)))
+            a = A_BRACKET;
+        else if (m < nmatch && match[m][0] <= i)
+            a = special = A_MATCH;
         if (v2 == v) { /* combining mark */
-            int x = x0 + v - 1 - b->left;
+            int sx = x0 + v - 1 - b->left;
             bool show = c >= 0x300 && !(c >= 0x200b && c <= 0x2064) && (c & ~15u) != 0xfe00 && c != 0xfeff;
-            if (show && !ascii_only && v > b->left && x < W && back[row * W + x].w == 1 && !back[row * W + x].mark)
-                back[row * W + x].mark = c;
+            if (show && !ascii_only && v > b->left && sx < W && back[row * W + sx].w == 1 && !back[row * W + sx].mark)
+                back[row * W + sx].mark = c;
         } else if (c == '\t' || v < b->left || v2 > b->left + w) {
             for (int k = imax(v, b->left); k < imin(v2, b->left + w); k++)
                 put(x0 + k - b->left, row, ' ', a);
         } else {
-            put_char(x0 + v - b->left, row, c, a, sel ? A_SEL : A_CTRL);
+            put_char(x0 + v - b->left, row, c, a, special);
         }
         v = v2;
         i += l1;
     }
-    if (s1 == INT_MAX && v >= b->left && v < b->left + w) /* the line break is selected too */
+    if (last && s1 == INT_MAX && v >= b->left && v < b->left + w) /* the line break is selected too */
         put(x0 + v - b->left, row, ' ', A_SEL);
 }
 
@@ -2268,7 +3085,7 @@ static void draw_status(const Buf *b, const char *hint)
     char r[128];
     const Line *l = ln(b, b->c.y);
     snprintf(r, sizeof r, "%s%s%s  %s  Line:%d  Col:%d ", b->latin1 ? "Latin-1  " : "", b->crlf ? "CRLF  " : "",
-             b->mark ? "MARK" : "", overwrite ? "OVR" : "INS", b->c.y + 1, x_to_col(l, b->c.x) + 1);
+             b->mark ? "MARK" : b->tail ? "FOLLOW" : "", overwrite ? "OVR" : "INS", b->c.y + 1, x_to_col(l, b->c.x) + 1);
     int rw = (int)strlen(r), max = W - rw - 3;
     if (max < 24) {
         snprintf(r, sizeof r, "%d:%d ", b->c.y + 1, x_to_col(l, b->c.x) + 1);
@@ -2310,21 +3127,113 @@ static int hot_letter(const char *s)
     return p ? tolower((unsigned char)p[1]) : 0;
 }
 
+static void draw_window(Buf *b, bool act)
+{
+    static struct {
+        const Buf *b;
+        Pos top;
+        int y, h, w;
+        bool wrap;
+    } last[2];
+    scroll_to_cursor(b);
+    int y0 = text_y(), h = text_h(), x0 = text_x(b), w = text_w(b), g = x0 - 1;
+    bool lower = split_on() && geo;
+
+    fill(0, y0 - 1, W, 1, glyph(0x2500, '-'), A_BORDER);
+    put(0, y0 - 1, glyph(lower ? 0x251c : 0x250c, '+'), A_BORDER);
+    put(W - 1, y0 - 1, glyph(lower ? 0x2524 : 0x2510, '+'), A_BORDER);
+    char t[PATH_MAX + 64];
+    snprintf(t, sizeof t, "%s%s%s", title_of(b), is_dirty(b) ? " *" : "", b->readonly ? " [read only]" : "");
+    int tw = imin(str_width(t), W - 8);
+    if (tw > 0) {
+        int x = (W - tw) / 2, a = act ? A_TITLE : A_BORDER;
+        put(x - 1, y0 - 1, ' ', a);
+        put(x + tw, y0 - 1, ' ', a);
+        put_path(x, y0 - 1, t, a, tw);
+    }
+    if (nbuf > 1) {
+        int i = 0;
+        while (i < nbuf - 1 && bufs[i] != b)
+            i++;
+        snprintf(t, sizeof t, " %d/%d ", i + 1, nbuf);
+        put_str(W - 2 - (int)strlen(t), y0 - 1, t, A_BORDER, 12);
+    }
+
+    have_bracket = act && bracket_at_cursor(b, 2000, &bracket[0], &bracket[1]);
+    Pos r = {b->top, b->topx}, c = cursor_row(b);
+    int cy = -1;
+    bool more = true;
+    for (int k = 0; k < h; k++) {
+        put(0, y0 + k, glyph(0x2502, '|'), A_BORDER);
+        if (!more)
+            continue;
+        const Line *l = ln(b, r.y);
+        int e = row_end(b, l, r.x);
+        if (g && !r.x) {
+            snprintf(t, sizeof t, "%*d", (g - 1) & 15, r.y + 1);
+            put_str(1, y0 + k, t, A_NUM, g);
+        }
+        hl_upto(b, r.y);
+        draw_row(b, r.y, r.x, e < 0 ? (int)l->len : e, e < 0, y0 + k, !k || !r.x);
+        if (!pos_cmp(r, c))
+            cy = k;
+        more = row_next(b, &r);
+    }
+
+    if (h >= 4) {
+        fill(W - 1, y0, 1, h, glyph(0x2591, ':'), A_BAR);
+        put(W - 1, y0, glyph(0x2191, '^'), A_BAR);
+        put(W - 1, y0 + h - 1, glyph(0x2193, 'v'), A_BAR);
+        put(W - 1, y0 + 1 + thumb_pos(h - 2, b->top, cfg.wrap ? b->n - 1 : b->n - h), glyph(0x2588, '#'), A_THUMB);
+    }
+    if (act) {
+        int cx = row_col(ln(b, c.y), c.x, b->c.x) - b->left;
+        if (cfg.wrap)
+            cx = imin(cx, w - 1);
+        curx = -1;
+        if (cx >= 0 && cx < w && cy >= 0) {
+            curx = x0 + cx;
+            cury = y0 + cy;
+        }
+    }
+
+    Pos top = {b->top, b->topx};
+    if (last[geo].b == b && last[geo].y == y0 && last[geo].h == h && last[geo].w == w && last[geo].wrap == cfg.wrap &&
+        last[geo].top.y < b->n) {
+        scroll_hint[geo].top = y0;
+        scroll_hint[geo].bot = y0 + h - 1;
+        scroll_hint[geo].by += row_distance(b, last[geo].top, top, h);
+    } else {
+        scroll_hint[geo].by = 0;
+    }
+    last[geo].b = b;
+    last[geo].top = top;
+    last[geo].y = y0, last[geo].h = h, last[geo].w = w;
+    last[geo].wrap = cfg.wrap;
+}
+
+static bool search_prepare(void);
+
 static void draw_all(int menu, const char *hint)
 {
-    static const Buf *last;
-    static int last_top, last_h;
     Buf *b = cur();
-    scroll_to_cursor(b);
-    int h = text_h(), x0 = text_x(b), w = text_w(b), g = x0 - 1;
+    bool keep = show_matches;
     for (int i = 0; i < W * H; i++)
         back[i] = (Cell){' ', 0, A_TEXT, 1};
-
-    if (cfg.syntax && b->lang && lang_states(b->lang))
-        for (int end = imin(b->top + h, b->n); b->hlv < end; b->hlv++) {
-            Line *l = ln(b, b->hlv);
-            l->st = (uint32_t)hl_line(b->lang, l->s, (int)l->len, b->hlv ? ln(b, b->hlv - 1)->st : 0, NULL) & 15u;
-        }
+    show_matches = show_matches && search_prepare();
+    if (split_on()) { /* the other window: borrow the Buf for its view */
+        View v = view_get(other_buf);
+        view_set(other_buf, other);
+        geo = !active;
+        draw_window(other_buf, false);
+        geo = active;
+        other = view_get(other_buf);
+        view_set(other_buf, v);
+    }
+    draw_window(b, true);
+    show_matches = keep;
+    if (menu >= 0)
+        curx = -1;
 
     fill(0, 0, W, 1, ' ', A_MENU);
     for (int i = 0; i < LEN(MENU_TITLE); i++) {
@@ -2334,70 +3243,15 @@ static void draw_all(int menu, const char *hint)
             fill(x, 0, (int)strlen(MENU_TITLE[i]) + 1, 1, ' ', A_MSEL);
         put_hot(x + 1, 0, MENU_TITLE[i], on ? A_MSEL : A_MENU, on ? A_MSELHOT : A_MHOT);
     }
-
-    uint32_t hz = glyph(0x2500, '-'), vt = glyph(0x2502, '|');
-    fill(0, 1, W, 1, hz, A_BORDER);
-    put(0, 1, glyph(0x250c, '+'), A_BORDER);
-    put(W - 1, 1, glyph(0x2510, '+'), A_BORDER);
-    char t[PATH_MAX + 64];
-    snprintf(t, sizeof t, "%s%s%s", title_of(b), is_dirty(b) ? " *" : "", b->readonly ? " [read only]" : "");
-    int tw = imin(str_width(t), W - 8);
-    if (tw > 0) {
-        int x = (W - tw) / 2;
-        put(x - 1, 1, ' ', A_TITLE);
-        put(x + tw, 1, ' ', A_TITLE);
-        put_path(x, 1, t, A_TITLE, tw);
-    }
-    if (nbuf > 1) {
-        snprintf(t, sizeof t, " %d/%d ", curbuf + 1, nbuf);
-        put_str(W - 2 - (int)strlen(t), 1, t, A_BORDER, 12);
-    }
-
-    for (int r = 0; r < h; r++) {
-        int y = b->top + r;
-        put(0, 2 + r, vt, A_BORDER);
-        if (y >= b->n)
-            continue;
-        if (g) {
-            snprintf(t, sizeof t, "%*d", (g - 1) & 15, y + 1);
-            put_str(1, 2 + r, t, A_NUM, g);
-        }
-        draw_line(b, y, 2 + r);
-    }
-
-    uint32_t shade = glyph(0x2591, ':'), block = glyph(0x2588, '#');
-    if (h >= 4) {
-        fill(W - 1, 2, 1, h, shade, A_BAR);
-        put(W - 1, 2, glyph(0x2191, '^'), A_BAR);
-        put(W - 1, 1 + h, glyph(0x2193, 'v'), A_BAR);
-        put(W - 1, 3 + thumb_pos(h - 2, b->top, b->n - h), block, A_THUMB);
-    }
     put(0, H - 2, glyph(0x2514, '+'), A_BORDER);
     put(W - 1, H - 2, glyph(0x2518, '+'), A_BORDER);
     if (W > 12) {
-        fill(1, H - 2, W - 2, 1, shade, A_BAR);
+        fill(1, H - 2, W - 2, 1, glyph(0x2591, ':'), A_BAR);
         put(1, H - 2, glyph(0x2190, '<'), A_BAR);
         put(W - 2, H - 2, glyph(0x2192, '>'), A_BAR);
-        put(2 + thumb_pos(W - 4, b->left, imax(256, b->left + w)), H - 2, block, A_THUMB);
+        put(2 + thumb_pos(W - 4, b->left, imax(256, b->left + text_w(b))), H - 2, glyph(0x2588, '#'), A_THUMB);
     }
     draw_status(b, hint);
-
-    int cx = x_to_col(ln(b, b->c.y), b->c.x) - b->left, cy = b->c.y - b->top;
-    curx = -1;
-    if (cx >= 0 && cx < w && cy >= 0 && cy < h && menu < 0) {
-        curx = x0 + cx;
-        cury = 2 + cy;
-    }
-    if (last == b && last_h == H) {
-        scroll_top = 2;
-        scroll_bot = 1 + h;
-        scroll_by += b->top - last_top;
-    } else {
-        scroll_by = 0;
-    }
-    last = b;
-    last_top = b->top;
-    last_h = H;
 }
 
 static void shadow(int x, int y, int w, int h)
@@ -2979,7 +3833,7 @@ static bool file_dialog(bool save, const char *start, const char *name, char *re
 /* ---- 12 search -------------------------------------------------------- */
 
 static Field f_find, f_with;
-static bool  opt_case, opt_word;
+static bool  opt_case, opt_word, opt_regex;
 
 /* Lower case for ASCII, Latin, Greek and Cyrillic.  The length of the text
  * stays the same, so that offsets in the result fit the original. */
@@ -3010,63 +3864,210 @@ static void fold(char *o, const char *s, int n)
     }
 }
 
-/* Prepared search text.  line_match() looks for it in one line. */
-static char needle[PATH_MAX];
-static int  nneedle;
-static Str  folded;
+/* The prepared search text.  Regular expressions are compiled twice: bytes are
+ * enough for lines of plain ASCII and several times faster than UTF-8. */
+static char     needle[PATH_MAX];
+static int      nneedle;
+static Str      folded;
+static regex_t  rx[2];
+static bool     rx_ok[2], rx_utf8; /* rx_utf8: the present line needs rx[1] */
+static char     rx_error[100];
+static locale_t utf8_locale;
 
-static void search_prepare(void)
+/* \d and \t are missing from POSIX expressions */
+static void regex_translate(char *o, size_t cap, const char *s)
+{
+    size_t n = 0;
+    for (bool set = false; *s && n + 8 < cap; s++) {
+        if (*s == '\\' && s[1] && !set) {
+            s++;
+            if (*s == 'd' || *s == 'D')
+                n += (size_t)snprintf(o + n, cap - n, "[%s0-9]", *s == 'D' ? "^" : "");
+            else if (*s == 't')
+                o[n++] = '\t';
+            else
+                o[n++] = '\\', o[n++] = *s;
+            continue;
+        }
+        if (*s == '[' && !set) {
+            set = true;
+            o[n++] = *s;
+            if (s[1] == '^')
+                o[n++] = *++s;
+            if (s[1] == ']')
+                o[n++] = *++s;
+            continue;
+        }
+        set = set && *s != ']';
+        o[n++] = *s;
+    }
+    o[n] = 0;
+}
+
+static bool regex_prepare(void)
+{
+    static char key[PATH_MAX + 1], t[PATH_MAX * 2];
+    static bool tried;
+    char mode = opt_case ? 'C' : 'c';
+    if (key[0] == mode && !strcmp(key + 1, f_find.s))
+        return rx_ok[0];
+    key[0] = mode;
+    memcpy(key + 1, f_find.s, (size_t)f_find.n + 1);
+    for (int i = 0; i < 2; i++)
+        if (rx_ok[i])
+            regfree(&rx[i]);
+    rx_ok[0] = rx_ok[1] = false;
+    if (!tried) {
+        static const char *const L[] = {"C.UTF-8", "en_US.UTF-8", ""};
+        tried = true;
+        for (int i = 0; i < LEN(L) && !utf8_locale; i++) {
+            utf8_locale = newlocale(LC_CTYPE_MASK, L[i], (locale_t)0);
+            if (!utf8_locale)
+                continue;
+            /* nl_langinfo_l() gives a wrong answer in a static program */
+            wchar_t u = 0;
+            mbstate_t st = {0};
+            locale_t old = uselocale(utf8_locale);
+            bool ok = mbrtowc(&u, "\xc3\xa4", 2, &st) == 2 && u == 0xe4;
+            uselocale(old);
+            if (!ok) {
+                freelocale(utf8_locale);
+                utf8_locale = (locale_t)0;
+            }
+        }
+    }
+    int flags = REG_EXTENDED | (opt_case ? 0 : REG_ICASE);
+    regex_translate(t, sizeof t, f_find.s);
+    int e = regcomp(&rx[0], t, flags);
+    rx_ok[0] = e == 0;
+    if (e)
+        regerror(e, &rx[0], rx_error, sizeof rx_error);
+    else if (utf8_locale) {
+        locale_t old = uselocale(utf8_locale);
+        rx_ok[1] = regcomp(&rx[1], t, flags) == 0;
+        uselocale(old);
+    }
+    return rx_ok[0];
+}
+
+/* false: there is nothing to look for, or the expression is not valid */
+static bool search_prepare(void)
 {
     nneedle = f_find.n;
+    if (!nneedle)
+        return false;
+    if (opt_regex)
+        return regex_prepare();
     if (opt_case)
         memcpy(needle, f_find.s, (size_t)f_find.n);
     else
         fold(needle, f_find.s, f_find.n);
+    return true;
 }
 
+/* the text of a line in the form that next_match() wants */
 static const char *line_text(const Line *l)
 {
-    if (opt_case)
+    if (!l->len)
+        return "";
+    if (opt_regex) {
+        rx_utf8 = false;
+        for (uint32_t i = 0; i < l->len && !rx_utf8; i++)
+            rx_utf8 = l->s[i] & 0x80;
+        rx_utf8 = rx_utf8 && rx_ok[1];
+    } else if (opt_case) {
         return l->s;
-    if (folded.cap < l->len) {
-        folded.cap = (size_t)l->len * 2;
+    }
+    if (folded.cap <= l->len) {
+        folded.cap = (size_t)l->len * 2 + 1;
         folded.s = xrealloc(folded.s, folded.cap);
     }
-    fold(folded.s, l->s, (int)l->len);
+    if (opt_regex) { /* regexec() wants a 0 at the end */
+        memcpy(folded.s, l->s, l->len);
+        folded.s[l->len] = 0;
+    } else {
+        fold(folded.s, l->s, (int)l->len);
+    }
     return folded.s;
 }
 
-static int next_match(const char *s, int n, int from)
+/* Finds the next match that starts at or after `from`; -1: none.  Empty
+ * matches of an expression are skipped.  sub: 10 places for groups, or NULL. */
+static int next_match(const char *s, int n, int from, int *len, regmatch_t *sub)
 {
-    while (nneedle && from + nneedle <= n) {
-        const char *q = memmem(s + from, (size_t)(n - from), needle, (size_t)nneedle);
-        if (!q)
-            return -1;
-        int i = (int)(q - s), e = i + nneedle;
-        if (!opt_word || ((i == 0 || !is_word(s[i - 1])) && (e == n || !is_word(s[e]))))
+    while (from < n) {
+        int i, e;
+        if (opt_regex) {
+            regmatch_t own[10], *m = sub ? sub : own;
+            m[0].rm_so = from;
+            m[0].rm_eo = n;
+            locale_t old = rx_utf8 ? uselocale(utf8_locale) : (locale_t)0;
+            int r = regexec(&rx[rx_utf8], s, 10, m, REG_STARTEND);
+            if (rx_utf8)
+                uselocale(old);
+            if (r)
+                return -1;
+            i = (int)m[0].rm_so;
+            e = (int)m[0].rm_eo;
+            if (e == i) {
+                from = next_char(s, n, i);
+                continue;
+            }
+            while (i > 0 && (s[i] & 0xc0) == 0x80) /* whole characters only */
+                i--;
+            while (e < n && (s[e] & 0xc0) == 0x80)
+                e++;
+        } else {
+            const char *q = from + nneedle <= n ? memmem(s + from, (size_t)(n - from), needle, (size_t)nneedle) : NULL;
+            if (!q)
+                return -1;
+            i = (int)(q - s);
+            e = i + nneedle;
+        }
+        if (!opt_word || ((i == 0 || !is_word(s[i - 1])) && (e == n || !is_word(s[e])))) {
+            *len = e - i;
             return i;
-        from = i + 1;
+        }
+        from = next_char(s, n, i);
     }
     return -1;
 }
 
-/* Finds from p; *wrapped is set if the search went past the end. */
-static bool find_text(const Buf *b, Pos p, bool backward, Pos *res, bool *wrapped)
+/* for drawing: the matches of one line go to match[] */
+static void line_matches(const Line *l)
 {
-    search_prepare();
+    static int cap;
+    const char *s = line_text(l);
+    int len;
+    for (int i = next_match(s, (int)l->len, 0, &len, NULL); i >= 0 && nmatch < 10000;
+         i = next_match(s, (int)l->len, i + len, &len, NULL)) {
+        if (nmatch == cap)
+            match = xrealloc(match, (size_t)(cap = cap * 2 + 64) * sizeof *match);
+        match[nmatch][0] = i;
+        match[nmatch++][1] = i + len;
+    }
+}
+
+/* Finds from p; *wrapped is set if the search went past the end. */
+static bool find_text(const Buf *b, Pos p, bool backward, Pos *res, int *len, bool *wrapped)
+{
     *wrapped = false;
+    if (!search_prepare())
+        return false;
     for (int k = 0; k <= b->n; k++) {
-        int y = backward ? (p.y - k + 2 * b->n) % b->n : (p.y + k) % b->n;
+        int y = backward ? (p.y - k + 2 * b->n) % b->n : (p.y + k) % b->n, n, at = -1;
         const Line *l = ln(b, y);
-        if ((int)l->len < nneedle)
+        if (!l->len || (!opt_regex && (int)l->len < nneedle))
             continue;
         const char *s = line_text(l);
-        int at = -1;
         if (!backward) {
-            at = next_match(s, (int)l->len, k ? 0 : p.x);
+            at = next_match(s, (int)l->len, k ? 0 : p.x, len, NULL);
         } else {
-            for (int i = next_match(s, (int)l->len, 0); i >= 0 && (k || i < p.x); i = next_match(s, (int)l->len, i + 1))
+            for (int i = next_match(s, (int)l->len, 0, &n, NULL); i >= 0 && (k || i < p.x);
+                 i = next_match(s, (int)l->len, i + n, &n, NULL)) {
                 at = i;
+                *len = n;
+            }
         }
         if (at >= 0) {
             *res = (Pos){y, at};
@@ -3077,14 +4078,61 @@ static bool find_text(const Buf *b, Pos p, bool backward, Pos *res, bool *wrappe
     return false;
 }
 
+/* "Match 3 of 17"; gives up if the file is so large that it takes long */
+static bool count_matches(const Buf *b, Pos at, int *idx, int *total)
+{
+    int64_t end = now_ms() + 150;
+    *idx = *total = 0;
+    for (int y = 0; y < b->n; y++) {
+        const Line *l = ln(b, y);
+        if ((y & 255) == 255 && now_ms() > end)
+            return false;
+        if (!l->len || (!opt_regex && (int)l->len < nneedle))
+            continue;
+        const char *s = line_text(l);
+        int len;
+        for (int i = next_match(s, (int)l->len, 0, &len, NULL); i >= 0; i = next_match(s, (int)l->len, i + len, &len, NULL)) {
+            ++*total;
+            if (pos_cmp((Pos){y, i}, at) <= 0)
+                *idx = *total;
+        }
+    }
+    return true;
+}
+
+/* The text that replaces a match.  With regular expressions \1 to \9 stand
+ * for groups, \0 for the whole match, \n for a line break and \t for a tab. */
+static void add_replacement(Str *o, const char *s, const regmatch_t *sub)
+{
+    const char *w = f_with.s, *e = w + f_with.n;
+    if (!opt_regex) {
+        str_add(o, w, (size_t)f_with.n);
+        return;
+    }
+    for (; w < e; w++) {
+        if (*w != '\\' || w + 1 == e) {
+            str_add(o, w, 1);
+            continue;
+        }
+        w++;
+        if (*w >= '0' && *w <= '9') {
+            const regmatch_t *m = &sub[*w - '0'];
+            if (m->rm_so >= 0)
+                str_add(o, s + m->rm_so, (size_t)(m->rm_eo - m->rm_so));
+        } else {
+            str_add(o, *w == 'n' ? "\n" : *w == 't' ? "\t" : w, 1);
+        }
+    }
+}
+
 /* ---- 13 commands ------------------------------------------------------ */
 
 enum {
     C_NONE, C_NEW, C_OPEN, C_SAVE, C_SAVEAS, C_CLOSE, C_EXIT,
     C_UNDO, C_REDO, C_CUT, C_COPY, C_PASTE, C_DELETE, C_SELALL, C_MARK, C_DELLINE, C_DUPLINE,
-    C_FIND, C_NEXT, C_PREV, C_REPLACE, C_GOTO,
-    C_NUMBERS, C_SYNTAX, C_NEXTFILE, C_FILE,
-    C_BLUE = C_FILE + MAXBUF, C_DARK, C_LIGHT, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
+    C_FIND, C_NEXT, C_PREV, C_REPLACE, C_GOTO, C_BRACKET,
+    C_RELOAD, C_NUMBERS, C_SYNTAX, C_WRAP, C_SPLIT, C_OTHER, C_TAIL, C_NEXTFILE, C_FILE,
+    C_RECENT = C_FILE + MAXBUF, C_BLUE = C_RECENT + HISTORY, C_DARK, C_LIGHT, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
 };
 
 static bool quitting;
@@ -3102,6 +4150,7 @@ static void edited(Buf *b)
 {
     b->want = -1;
     b->follow = true;
+    show_matches = false;
     clear_sel(b);
 }
 
@@ -3248,12 +4297,20 @@ static Pos word_right(const Buf *b, Pos p)
     return p;
 }
 
-static void move_lines(Buf *b, int d)
+/* Moves up or down by rows and tries to keep the column. */
+static void move_rows(Buf *b, int d)
 {
+    Pos r = cursor_row(b);
     if (b->want < 0)
-        b->want = x_to_col(ln(b, b->c.y), b->c.x);
-    int y = clamp(b->c.y + d, 0, b->n - 1);
-    b->c = (Pos){y, col_to_x(ln(b, y), b->want)};
+        b->want = row_col(ln(b, r.y), r.x, b->c.x);
+    if (!cfg.wrap)
+        r.y = clamp(r.y + d, 0, b->n - 1);
+    else
+        for (int i = abs(d); i > 0 && (d > 0 ? row_next(b, &r) : row_prev(b, &r)); i--)
+            ;
+    const Line *l = ln(b, r.y);
+    int e = row_end(b, l, r.x), x = row_x(l, r.x, e < 0 ? (int)l->len : e, b->want);
+    b->c = (Pos){r.y, e >= 0 && x >= e ? prev_char(l->s, e) : x};
 }
 
 static void set_pos(Buf *b, int y, int x)
@@ -3372,13 +4429,21 @@ static void duplicate_line(Buf *b)
     edited(b);
 }
 
-static void select_match(Buf *b, Pos p)
+static void select_match(Buf *b, Pos p, int len)
 {
     b->an = p;
-    b->c = (Pos){p.y, p.x + nneedle};
+    b->c = (Pos){p.y, p.x + len};
     b->sel = true;
     b->mark = false;
     moved_cursor(b);
+}
+
+static void not_found(void)
+{
+    if (opt_regex && !rx_ok[0])
+        say(true, "The regular expression is not valid: %s", rx_error);
+    else
+        say(true, "Not found: %.200s", f_find.s);
 }
 
 static void find_again(bool backward)
@@ -3386,17 +4451,22 @@ static void find_again(bool backward)
     Buf *b = cur();
     Pos p = b->c, s, e;
     bool wrapped;
+    int len, idx, total;
     if (has_sel(b)) {
         sel_range(b, &s, &e);
         p = backward ? s : e;
     }
-    if (!find_text(b, p, backward, &s, &wrapped)) {
-        say(true, "Not found: %.200s", f_find.s);
+    show_matches = true;
+    if (!find_text(b, p, backward, &s, &len, &wrapped)) {
+        not_found();
         return;
     }
-    select_match(b, s);
-    if (wrapped)
-        say(false, backward ? "Continued from the end of the file" : "Continued from the start of the file");
+    select_match(b, s, len);
+    const char *w = !wrapped ? "" : backward ? "Continued from the end of the file" : "Continued from the start of the file";
+    if (count_matches(b, s, &idx, &total))
+        say(false, "Match %d of %d%s%s", idx, total, *w ? ". " : "", w);
+    else if (*w)
+        say(false, "%s", w);
 }
 
 /* a short selection becomes the text to search for */
@@ -3423,50 +4493,105 @@ static void cmd_find(void)
         {I_FIELD, 3, 2, 50, "&Find: ", &f_find, NULL, 0},
         {I_CHECK, 3, 4, 0, "&Match upper and lower case", NULL, &opt_case, 0},
         {I_CHECK, 3, 5, 0, "&Whole word", NULL, &opt_word, 0},
-        {I_BUTTON, 15, 7, 0, "Find &Next", NULL, NULL, 1},
-        {I_BUTTON, 31, 7, 0, "&Cancel", NULL, NULL, -1},
+        {I_CHECK, 3, 6, 0, "&Regular expression", NULL, &opt_regex, 0},
+        {I_BUTTON, 15, 8, 0, "Find &Next", NULL, NULL, 1},
+        {I_BUTTON, 31, 8, 0, "&Cancel", NULL, NULL, -1},
     };
     find_default(cur());
-    if (run_form("Find", 56, 9, it, LEN(it), 0, false) == 1 && f_find.n)
+    bool old = show_matches;
+    show_matches = true; /* the matches light up while the text is typed */
+    if (run_form("Find", 56, 10, it, LEN(it), 0, true) == 1 && f_find.n)
         find_again(false);
+    else
+        show_matches = old;
 }
 
-/* Replaces the matches of line y that start at or after x. */
-static int replace_line(Buf *b, int y, int x)
+/* Replaces the matches of line y.  *added: how many lines there are more. */
+static int replace_line(Buf *b, int y, int *added)
 {
     const Line *l = ln(b, y);
-    if ((int)l->len - x < nneedle)
+    *added = 0;
+    if (!l->len || (!opt_regex && (int)l->len < nneedle))
         return 0;
     const char *s = line_text(l);
-    int first = next_match(s, (int)l->len, x), count = 0, at = first;
+    regmatch_t sub[10];
+    int len, first = next_match(s, (int)l->len, 0, &len, sub), count = 0, at = first;
     if (first < 0)
         return 0;
     Str t = {0};
-    for (int m = first; m >= 0; m = next_match(s, (int)l->len, at)) {
+    for (int m = first; m >= 0; m = next_match(s, (int)l->len, at, &len, sub)) {
         str_add(&t, l->s + at, (size_t)(m - at));
-        str_add(&t, f_with.s, (size_t)f_with.n);
-        at = m + nneedle;
+        add_replacement(&t, l->s, sub);
+        at = m + len;
         count++;
     }
     ed_delete(b, (Pos){y, first}, (Pos){y, at}, JOIN_NONE);
-    ed_insert(b, (Pos){y, first}, t.s, t.n, JOIN_NONE);
+    *added = ed_insert(b, (Pos){y, first}, t.s, t.n, JOIN_NONE).y - y;
     free(t.s);
     return count;
 }
 
-static int replace_all(Buf *b, Pos from)
+static int replace_all(Buf *b)
 {
-    int count = 0;
-    search_prepare();
+    int count = 0, added;
+    if (!search_prepare())
+        return 0;
     group_begin(b);
-    for (int y = from.y; y < b->n; y++)
-        count += replace_line(b, y, y == from.y ? from.x : 0);
+    for (int y = 0; y < b->n; y += added + 1)
+        count += replace_line(b, y, &added);
     group_end(b);
     set_pos(b, b->c.y, b->c.x);
     const Line *l = ln(b, b->c.y); /* not inside a character */
     while (b->c.x > 0 && b->c.x < (int)l->len && (l->s[b->c.x] & 0xc0) == 0x80)
         b->c.x--;
     return count;
+}
+
+/* Asks about each match, from the cursor around the whole file.  -1: there
+ * were matches, but none was replaced. */
+static int replace_each(Buf *b)
+{
+    Pos p = b->c, start, e, m;
+    bool past = false, wrapped;
+    int count = 0, len, none = 0;
+    if (has_sel(b))
+        sel_range(b, &p, &e);
+    start = p;
+    while (find_text(b, p, false, &m, &len, &wrapped)) {
+        if (wrapped && past)
+            break;
+        past = past || wrapped;
+        if (past && pos_cmp(m, start) >= 0)
+            break;
+        none = -1;
+        select_match(b, m, len);
+        draw_all(-1, NULL);
+        int a = ask("Replace", "Replace this one?", curx < 0 || cury < H / 2, "&Replace", "&Skip", "&All", "&Cancel");
+        if (a == 0) {
+            regmatch_t sub[10];
+            Str t = {0};
+            const Line *l = ln(b, m.y);
+            next_match(line_text(l), (int)l->len, m.x, &len, sub);
+            add_replacement(&t, l->s, sub);
+            e = (Pos){m.y, m.x + len};
+            group_begin(b);
+            ed_delete(b, m, e, JOIN_NONE);
+            p = ed_insert(b, m, t.s, t.n, JOIN_NONE);
+            group_end(b);
+            free(t.s);
+            shift_delete(&start, m, e);
+            shift_insert(&start, m, p);
+            b->c = p;
+            b->sel = false;
+            count++;
+        } else if (a == 1) {
+            p = (Pos){m.y, m.x + len};
+        } else {
+            count += a == 2 ? replace_all(b) : 0;
+            break;
+        }
+    }
+    return count ? count : none;
 }
 
 static void cmd_replace(void)
@@ -3476,58 +4601,41 @@ static void cmd_replace(void)
         {I_FIELD, 3, 4, 50, "Replace &with: ", &f_with, NULL, 0},
         {I_CHECK, 3, 6, 0, "&Match upper and lower case", NULL, &opt_case, 0},
         {I_CHECK, 3, 7, 0, "Wh&ole word", NULL, &opt_word, 0},
-        {I_BUTTON, 5, 9, 0, "Ask &Each Time", NULL, NULL, 1},
-        {I_BUTTON, 25, 9, 0, "Replace &All", NULL, NULL, 2},
-        {I_BUTTON, 43, 9, 0, "&Cancel", NULL, NULL, -1},
+        {I_CHECK, 3, 8, 0, "&Regular expression (\\1 is the first group)", NULL, &opt_regex, 0},
+        {I_BUTTON, 5, 10, 0, "Ask &Each Time", NULL, NULL, 1},
+        {I_BUTTON, 25, 10, 0, "Replace &All", NULL, NULL, 2},
+        {I_BUTTON, 43, 10, 0, "&Cancel", NULL, NULL, -1},
     };
     Buf *b = cur();
     find_default(b);
-    int r = run_form("Replace", 56, 11, it, LEN(it), 0, false), count = 0;
-    if (r < 1 || !f_find.n)
+    bool old = show_matches;
+    show_matches = true;
+    int r = run_form("Replace", 56, 12, it, LEN(it), 0, true);
+    if (r < 1 || !f_find.n) {
+        show_matches = old;
         return;
-    if (r == 2) {
-        count = replace_all(b, (Pos){0, 0});
-        edited(b);
-    } else {
-        Pos p = b->c, start, e, m;
-        if (has_sel(b))
-            sel_range(b, &p, &e);
-        start = p;
-        bool past = false, wrapped;
-        while (find_text(b, p, false, &m, &wrapped)) {
-            if (wrapped && past)
-                break;
-            past = past || wrapped;
-            if (past && pos_cmp(m, start) >= 0)
-                break;
-            select_match(b, m);
-            scroll_to_cursor(b);
-            int a = ask("Replace", "Replace this one?", b->c.y - b->top < text_h() / 2, "&Replace", "&Skip", "&All",
-                        "&Cancel");
-            if (a == 0) {
-                group_begin(b);
-                ed_delete(b, m, (Pos){m.y, m.x + nneedle}, JOIN_NONE);
-                p = ed_insert(b, m, f_with.s, (size_t)f_with.n, JOIN_NONE);
-                group_end(b);
-                if (past && m.y == start.y)
-                    start.x += f_with.n - nneedle;
-                b->c = p;
-                b->sel = false;
-                count++;
-            } else if (a == 1) {
-                p = (Pos){m.y, m.x + nneedle};
-            } else {
-                if (a == 2)
-                    count += replace_all(b, (Pos){0, 0});
-                break;
-            }
-        }
-        edited(b);
     }
-    if (count)
+    int count = r == 2 ? replace_all(b) : replace_each(b);
+    edited(b);
+    if (count > 0)
         say(false, "%d replaced. Ctrl+Z takes it back.", count);
+    else if (count < 0)
+        say(false, "Nothing was replaced.");
     else
-        say(true, "Not found: %.200s", f_find.s);
+        not_found();
+}
+
+static void cmd_bracket(void)
+{
+    Buf *b = cur();
+    Pos p, q;
+    if (bracket_at_cursor(b, INT_MAX, &p, &q)) {
+        b->c = q;
+        b->sel = b->mark = false;
+        moved_cursor(b);
+    } else {
+        say(false, "There is no bracket with a partner at the cursor.");
+    }
 }
 
 static void cmd_goto(void)
@@ -3549,6 +4657,7 @@ static void cmd_goto(void)
     clear_sel(b);
     moved_cursor(b);
     b->top = imax(b->c.y - text_h() / 2, 0);
+    b->topx = 0;
 }
 
 static void oops(const char *what, const char *path)
@@ -3558,6 +4667,8 @@ static void oops(const char *what, const char *path)
     ask("Error", t, false, "&OK", NULL, NULL, NULL);
 }
 
+static void signals_init(void);
+
 static void dir_of(const Buf *b, char *o, size_t cap)
 {
     const char *s = b->path ? strrchr(b->path, '/') : NULL;
@@ -3565,6 +4676,129 @@ static void dir_of(const Buf *b, char *o, size_t cap)
         snprintf(o, cap, "%.*s", s == b->path ? 1 : (int)(s - b->path), b->path);
     else
         snprintf(o, cap, "%s", b->path ? "." : "");
+}
+
+/* Makes another file the current one.  Its text may have changed meanwhile. */
+static void set_cur(int i)
+{
+    curbuf = i;
+    Buf *b = cur();
+    Pos *p[] = {&b->c, &b->an};
+    for (int k = 0; k < 2; k++) {
+        p[k]->y = clamp(p[k]->y, 0, b->n - 1);
+        p[k]->x = clamp(p[k]->x, 0, (int)ln(b, p[k]->y)->len);
+    }
+}
+
+static void other_window(void)
+{
+    View v = view_get(cur());
+    Buf *b = cur();
+    int i = 0;
+    while (i < nbuf - 1 && bufs[i] != other_buf)
+        i++;
+    set_cur(i);
+    view_set(cur(), other);
+    other = v;
+    other_buf = b;
+    active = geo = !active;
+}
+
+static void split_window(void)
+{
+    split = !split;
+    active = geo = 0;
+    split_rows = 0;
+    if (split) {
+        other = view_get(cur());
+        other.sel = other.mark = false;
+        other_buf = cur();
+        if (H < 10)
+            say(true, "The terminal is too low to show two windows.");
+    }
+    cur()->follow = true;
+}
+
+/* b is about to be closed: the other window shows `next` instead */
+static void leave_buf(Buf *b, Buf *next)
+{
+    if (split && other_buf == b) {
+        other_buf = next;
+        other = view_get(next);
+        other.sel = other.mark = false;
+    }
+}
+
+static bool have_sudo(void)
+{
+    const char *p = getenv("PATH");
+    char t[PATH_MAX];
+    if (geteuid() == 0)
+        return false;
+    while (p && *p) {
+        int n = (int)strcspn(p, ":");
+        if (n && snprintf(t, sizeof t, "%.*s/sudo", n, p) < (int)sizeof t && access(t, X_OK) == 0)
+            return true;
+        p += n + (p[n] == ':');
+    }
+    return false;
+}
+
+/* Runs "sudo dcedit --write-file PATH" with the text as its input.  The text is
+ * complete before sudo starts, so nothing can cut it short, and the file is
+ * saved in the same safe way as without sudo. */
+static bool sudo_save(Buf *b, const char *path)
+{
+    char exe[PATH_MAX], full[PATH_MAX * 2] = "";
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    int fd = memfd_create("dcedit", MFD_CLOEXEC), status = -1;
+    bool ok = n > 0 && fd >= 0 && buf_write(b, fd) && lseek(fd, 0, SEEK_SET) == 0;
+    if (path[0] != '/' && getcwd(full, PATH_MAX))
+        strcat(full, "/");
+    ok = ok && strlen(path) < PATH_MAX;
+    if (!ok) {
+        if (fd >= 0)
+            close(fd);
+        oops("Cannot start sudo to save", path);
+        return false;
+    }
+    exe[n] = 0;
+    strcat(full, path);
+    term_restore();
+    printf("\nSaving %s with sudo.\n", full);
+    fflush(stdout);
+    signal(SIGINT, SIG_IGN); /* Ctrl+C at the password is for sudo only */
+    signal(SIGQUIT, SIG_IGN);
+    pid_t pid = fork();
+    if (pid == 0) {
+        static const int S[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP, SIGPIPE, SIGWINCH};
+        for (int i = 0; i < LEN(S); i++)
+            signal(S[i], SIG_DFL);
+        sigprocmask(SIG_SETMASK, &wait_mask, NULL);
+        dup2(fd, 0);
+        execlp("sudo", "sudo", "--", exe, "--write-file", full, (char *)NULL);
+        _exit(127);
+    }
+    close(fd);
+    if (pid > 0)
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+    ok = pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!ok) {
+        char t[256];
+        fputs("\nThe file was not saved. Press Enter to go back to the editor.", stdout);
+        fflush(stdout);
+        while (read(tty_in, t, sizeof t) < 0 && errno == EINTR)
+            ;
+    }
+    signals_init();
+    term_start();
+    struct stat st;
+    if (ok && stat(path, &st) == 0)
+        buf_stat(b, &st);
+    if (!ok)
+        say(true, "Not saved");
+    return ok;
 }
 
 static bool save_buf(Buf *b, bool as)
@@ -3582,8 +4816,7 @@ static bool save_buf(Buf *b, bool as)
         }
     } else {
         snprintf(p, sizeof p, "%s", b->path);
-        if (b->exists && stat(p, &st) == 0 &&
-            (st.st_size != b->size || st.st_mtim.tv_sec != b->mtime.tv_sec || st.st_mtim.tv_nsec != b->mtime.tv_nsec)) {
+        if (b->exists && stat(p, &st) == 0 && disk_differs(b, &st)) {
             snprintf(t, sizeof t, "%.500s\nwas changed by another program after you opened it.\nOverwrite those changes?", p);
             if (ask("Save", t, false, "&Overwrite", "&Cancel", NULL, NULL) != 0)
                 return false;
@@ -3597,21 +4830,37 @@ static bool save_buf(Buf *b, bool as)
         b->latin1 = false;
     }
     if (!buf_save(b, p)) {
-        b->latin1 = latin1;
-        bool denied = errno == EACCES || errno == EPERM || errno == EROFS;
-        oops(denied ? "You may not write to this file. Use Save As to save a copy." : "Cannot save", p);
-        return false;
+        bool ok = false;
+        if (errno != EACCES && errno != EPERM) {
+            oops("Cannot save", p);
+        } else {
+            bool sudo = have_sudo();
+            snprintf(t, sizeof t, "You do not have the right to write to\n%.500s", p);
+            int a = ask("Save", t, false, sudo ? "Save with s&udo" : "Save &As...", sudo ? "Save &As..." : "&Cancel",
+                        sudo ? "&Cancel" : NULL, NULL);
+            if (sudo && a == 0)
+                ok = sudo_save(b, p);
+            else if (a == (sudo ? 1 : 0)) {
+                b->latin1 = latin1;
+                return save_buf(b, true);
+            }
+        }
+        if (!ok) {
+            b->latin1 = latin1;
+            return false;
+        }
     }
     if (!b->path || strcmp(b->path, p)) {
-        free(b->path);
-        b->path = xstrdup(p);
+        backup_remove(b);
+        buf_set_path(b, p);
         b->lang = lang_find(b);
-        b->hlv = 0;
+        hl_reset(b);
     }
-    b->readonly = false;
+    b->readonly = access(p, W_OK) != 0;
     b->meta_dirty = false;
     b->saved = b->upos;
     b->joinkind = JOIN_NONE;
+    backup_remove(b);
     say(false, "Saved %.150s (%d lines)", base_name(p), b->n - (b->n > 1 && !ln(b, b->n - 1)->len));
     return true;
 }
@@ -3631,12 +4880,110 @@ static void add_buf(Buf *b)
 {
     Buf *c = nbuf ? cur() : NULL;
     if (c && !c->path && !is_dirty(c) && !c->nop && c->n == 1 && !ln(c, 0)->len) { /* unused and empty */
-        buf_free(c);
         bufs[curbuf] = b;
+        leave_buf(c, b);
+        buf_free(c);
         return;
     }
     bufs[nbuf] = b;
     curbuf = nbuf++;
+}
+
+/* Reads a backup into a new Buf; the file it belongs to goes to its path. */
+static Buf *backup_read(const char *name, struct stat *st)
+{
+    char p[PATH_MAX], *s = NULL, *q;
+    size_t n = 0;
+    int fd = state_path(p, sizeof p, name, false) ? open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1, latin1, crlf;
+    if (fd < 0)
+        return NULL;
+    bool ok = fstat(fd, st) == 0 && S_ISREG(st->st_mode) && read_all(fd, (size_t)st->st_size, &s, &n);
+    close(fd);
+    if (!ok)
+        return NULL;
+    s[n < (size_t)st->st_size + 4096 ? n : n - 1] = 0;
+    int at = 0;
+    if (sscanf(s, "dcedit-backup 1\nlatin1 %d\ncrlf %d\npath%n", &latin1, &crlf, &at) < 2 || !at ||
+        !(q = strchr(s + at, '\n'))) {
+        free(s);
+        return NULL;
+    }
+    *q++ = 0;
+    Buf *b = buf_new();
+    if (s[at + 1])
+        b->path = xstrdup(s + at + 1);
+    size_t head = (size_t)(q - s);
+    memmove(s, q, n - head);
+    if (!buf_fill(b, s, n - head, true)) {
+        buf_free(b);
+        return NULL;
+    }
+    b->latin1 = latin1 != 0;
+    b->crlf = crlf != 0;
+    return b;
+}
+
+static bool is_dcedit(int pid)
+{
+    char p[40], t[32] = "";
+    snprintf(p, sizeof p, "/proc/%d/comm", pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    ssize_t n = read(fd, t, sizeof t - 1);
+    close(fd);
+    return n > 0 && !strncmp(t, "dcedit", 6);
+}
+
+/* Offers unsaved text that an interrupted session left behind. */
+static void backup_offer(Buf *b)
+{
+    char p[PATH_MAX], prefix[20], found[8][256], t[900], when[40];
+    int n = 0;
+    snprintf(prefix, sizeof prefix, "%016llx-", (unsigned long long)path_hash(b));
+    DIR *d = state_path(p, sizeof p, "", false) ? opendir(p) : NULL;
+    if (!d)
+        return;
+    for (struct dirent *e; n < LEN(found) && (e = readdir(d));) {
+        size_t l = strlen(e->d_name);
+        if (!strncmp(e->d_name, prefix, strlen(prefix)) && l > 4 && !strcmp(e->d_name + l - 4, ".bak"))
+            snprintf(found[n++], sizeof found[0], "%s", e->d_name);
+    }
+    closedir(d);
+    for (int i = 0; i < n; i++) {
+        int pid = atoi(found[i] + strlen(prefix));
+        struct stat st;
+        if (pid == (int)getpid())
+            continue;
+        if (is_dcedit(pid)) {
+            if (b->path)
+                say(true, "Another dcedit (process %d) has unsaved changes to this file.", pid);
+            continue;
+        }
+        Buf *o = backup_read(found[i], &st);
+        if (!o)
+            continue;
+        if ((o->path != NULL) == (b->abs != NULL) && (!o->path || !strcmp(o->path, b->abs))) {
+            struct tm tm;
+            localtime_r(&st.st_mtim.tv_sec, &tm);
+            strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
+            snprintf(t, sizeof t, "An interrupted session left unsaved changes to\n%.500s\nfrom %s.", title_of(b), when);
+            int a = ask("Recover", t, false, "&Recover", "&Delete Them", "&Not Now", NULL);
+            if (a == 0) {
+                buf_adopt(b, o);
+                b->meta_dirty = b->meta_dirty || b->latin1 != o->latin1 || b->crlf != o->crlf;
+                b->latin1 = o->latin1;
+                b->crlf = o->crlf;
+                if (is_dirty(b) && backup_write(b))
+                    b->bak_changes = b->changes;
+                say(false, "Recovered. Ctrl+S saves the text, Ctrl+Z takes it back.");
+            }
+            if ((a == 0 && (b->bak[0] || !is_dirty(b))) || a == 1)
+                if (state_path(p, sizeof p, found[i], false))
+                    unlink(p);
+        }
+        buf_free(o);
+    }
 }
 
 static bool open_path(const char *path, int line)
@@ -3645,7 +4992,7 @@ static bool open_path(const char *path, int line)
     if (stat(path, &st) == 0)
         for (int i = 0; i < nbuf; i++)
             if (bufs[i]->exists && bufs[i]->dev == st.st_dev && bufs[i]->ino == st.st_ino) {
-                curbuf = i;
+                set_cur(i);
                 return true;
             }
     if (nbuf == MAXBUF) {
@@ -3659,16 +5006,19 @@ static bool open_path(const char *path, int line)
         return false;
     }
     add_buf(b);
-    if (line > 0) {
-        set_pos(b, line - 1, 0);
+    int i = history_find(b);
+    if (line > 0 || i >= 0) { /* the given line, or the place of the last time */
+        set_pos(b, line > 0 ? line - 1 : hist[i].line, line > 0 ? 0 : hist[i].x);
+        const Line *l = ln(b, b->c.y);
+        while (b->c.x > 0 && b->c.x < (int)l->len && (l->s[b->c.x] & 0xc0) == 0x80)
+            b->c.x--;
         b->top = imax(b->c.y - text_h() / 2, 0);
     }
-    char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s.save", path);
-    if (stat(p, &st) == 0)
-        say(false, "Unsaved work from an interrupted session is in %.150s", base_name(p));
-    else if (!b->exists)
+    history_note(b);
+    if (!b->exists)
         say(false, "New file");
+    if (tty_active)
+        backup_offer(b);
     return true;
 }
 
@@ -3677,19 +5027,55 @@ static void cmd_close(void)
     Buf *b = cur();
     if (!may_close(b))
         return;
-    buf_free(b);
+    history_note(b);
+    backup_remove(b);
     memmove(bufs + curbuf, bufs + curbuf + 1, (size_t)(nbuf - curbuf - 1) * sizeof *bufs);
     nbuf--;
     if (!nbuf)
         bufs[nbuf++] = buf_new();
-    curbuf = imin(curbuf, nbuf - 1);
+    set_cur(imin(curbuf, nbuf - 1));
+    leave_buf(b, cur());
+    buf_free(b);
+}
+
+static void cmd_reload(void)
+{
+    Buf *b = cur();
+    if (!b->path) {
+        say(false, "This text has not been saved to a file yet.");
+        return;
+    }
+    int r = buf_reload(b);
+    if (r < 0)
+        oops("Cannot read the file again", b->path);
+    else
+        say(false, r ? "Read again. Ctrl+Z brings the old text back." : "The text is the same as on the disk.");
+    b->follow = true;
+}
+
+static void cmd_tail(void)
+{
+    Buf *b = cur();
+    if (b->tail) {
+        b->tail = false;
+        return;
+    }
+    if (!b->path || !b->exists || is_dirty(b)) {
+        say(true, "Save the file first. Only a saved file can be followed.");
+        return;
+    }
+    b->tail = true;
+    clear_sel(b);
+    to_end(&b->c, b);
+    moved_cursor(b);
+    say(false, "New lines are shown until you edit the file.");
 }
 
 static void cmd_exit(void)
 {
     for (int i = 0; i < nbuf; i++)
         if (is_dirty(bufs[i])) {
-            curbuf = i;
+            set_cur(i);
             if (!may_close(bufs[i]))
                 return;
         }
@@ -3708,6 +5094,11 @@ static void cmd_help(void)
         "  Ctrl+N  new      Ctrl+O  open     Ctrl+S  save",
         "  Ctrl+W  close    F6      next     Ctrl+Q  exit",
         "",
+        "Windows",
+        "  F4               two windows, or one again",
+        "  F7               go to the other window",
+        "  Alt+Z            wrap long lines",
+        "",
         "Selecting and editing",
         "  Shift+arrows     select text. If your terminal does not support",
         "                   this, press F8 and then use the arrows.",
@@ -3720,11 +5111,14 @@ static void cmd_help(void)
         "Moving",
         "  Ctrl+arrows      by word          Home, End     line",
         "  PgUp, PgDn       by page          Ctrl+Home/End file",
-        "  Ctrl+G           go to a line",
+        "  Ctrl+G           go to a line     Ctrl+B  matching bracket",
         "",
         "Searching",
         "  Ctrl+F  find     F3  next         Shift+F3  previous",
-        "  Ctrl+R  replace",
+        "  Ctrl+R  replace  Esc removes the colors of the matches",
+        "  Regular expressions: . any character, [a-z] a set, \\d a digit,",
+        "  * + ? repeat, ^ $ ends of the line, (...) a group, a|b either.",
+        "  In the replacement \\1 is the first group and \\n a new line.",
         "",
         "Clipboard",
         "  Copied text also goes to the clipboard of your own computer if",
@@ -3745,6 +5139,7 @@ static bool cmd_enabled(int c)
     case C_PASTE: return clip.n > 0;
     case C_NEXT: case C_PREV: return f_find.n > 0;
     case C_NEXTFILE: return nbuf > 1;
+    case C_RELOAD: return b->path != NULL;
     default: return true;
     }
 }
@@ -3820,9 +5215,25 @@ static void run_cmd(int c)
         break;
     case C_REPLACE: cmd_replace(); break;
     case C_GOTO: cmd_goto(); break;
+    case C_BRACKET: cmd_bracket(); break;
+    case C_RELOAD: cmd_reload(); break;
+    case C_TAIL: cmd_tail(); break;
+    case C_SPLIT: split_window(); break;
+    case C_OTHER:
+        if (split)
+            other_window();
+        else
+            split_window();
+        break;
+    case C_WRAP:
+        cfg.wrap = !cfg.wrap;
+        b->follow = true;
+        b->want = -1;
+        config_save();
+        break;
     case C_NUMBERS: cfg.numbers = !cfg.numbers; config_save(); break;
     case C_SYNTAX: cfg.syntax = !cfg.syntax; config_save(); break;
-    case C_NEXTFILE: curbuf = (curbuf + 1) % nbuf; break;
+    case C_NEXTFILE: set_cur((curbuf + 1) % nbuf); break;
     case C_BLUE: case C_DARK: case C_LIGHT:
         cfg.theme = c - C_BLUE;
         config_save();
@@ -3861,7 +5272,18 @@ static void run_cmd(int c)
         break;
     default:
         if (c >= C_FILE && c < C_FILE + nbuf)
-            curbuf = c - C_FILE;
+            set_cur(c - C_FILE);
+        if (c >= C_RECENT && c < C_RECENT + nhist) {
+            struct stat st;
+            int i = c - C_RECENT;
+            snprintf(p, sizeof p, "%s", hist[i].path);
+            if (stat(p, &st) == 0) {
+                open_path(p, 0);
+            } else {
+                say(true, "%.200s does not exist any more.", p);
+                history_drop(i);
+            }
+        }
         break;
     }
 }
@@ -3878,9 +5300,8 @@ static const MItem M_FILE[] = {
     {C_OPEN, "&Open...", "Ctrl+O", "Open a file"},
     {C_SAVE, "&Save", "Ctrl+S", "Save the file"},
     {C_SAVEAS, "Save &As...", "", "Save the file with another name"},
+    {C_RELOAD, "&Reload", "", "Read the file again from the disk"},
     {C_CLOSE, "&Close", "Ctrl+W", "Close the file"},
-    {0, NULL, NULL, NULL},
-    {C_EXIT, "E&xit", "Ctrl+Q", "Leave the editor"},
 };
 static const MItem M_EDIT[] = {
     {C_UNDO, "&Undo", "Ctrl+Z", "Take back the last change"},
@@ -3904,6 +5325,7 @@ static const MItem M_SEARCH[] = {
     {C_REPLACE, "&Replace...", "Ctrl+R", "Find text and replace it"},
     {0, NULL, NULL, NULL},
     {C_GOTO, "&Go to Line...", "Ctrl+G", "Move to a line by its number"},
+    {C_BRACKET, "Matching &Bracket", "Ctrl+B", "Move to the partner of the bracket at the cursor"},
 };
 static const MItem M_OPTIONS[] = {
     {C_BLUE, "&Blue", "", "Colors: the blue of MS-DOS Edit"},
@@ -3920,12 +5342,28 @@ static const MItem M_HELP[] = {
     {C_ABOUT, "&About", "", "About dcedit"},
 };
 
+/* "&1 name" for a menu; & in a name would mark a hot letter */
+static void menu_name(char *o, size_t cap, int no, const char *path, const char *mark)
+{
+    const char *s = base_name(path);
+    int w = 0, k = 0, l = (int)strlen(s);
+    while (k < l && w < 24 && k < 70) { /* whole characters only */
+        uint32_t c;
+        k += dec(s + k, l - k, &c);
+        w += cwidth(c);
+    }
+    int at = snprintf(o, cap, "%s%d ", no < 10 ? "&" : "", no);
+    snprintf(o + at, cap - (size_t)at, "%.*s%s", k, s, mark);
+    for (char *q = o + at; *q; q++)
+        *q = *q == '&' ? '+' : *q;
+}
+
 static int menu_items(int m, const MItem **res)
 {
-    static MItem view[4 + MAXBUF];
+    static MItem view[12 + MAXBUF], file[20];
+    static char  recent[9][100];
     static char  name[MAXBUF][100], key[MAXBUF][8];
     switch (m) {
-    case 0: *res = M_FILE; return LEN(M_FILE);
     case 1: *res = M_EDIT; return LEN(M_EDIT);
     case 2: *res = M_SEARCH; return LEN(M_SEARCH);
     case 4: *res = M_OPTIONS; return LEN(M_OPTIONS);
@@ -3933,23 +5371,37 @@ static int menu_items(int m, const MItem **res)
     default: break;
     }
     int n = 0;
+    if (m == 0) {
+        int k = 0;
+        for (; n < LEN(M_FILE); n++)
+            file[n] = M_FILE[n];
+        file[n++] = (MItem){0, NULL, NULL, NULL};
+        for (int i = 0; i < nhist && k < imin(LEN(recent), imax(H - 14, 3)); i++) {
+            bool open = false;
+            for (int j = 0; j < nbuf; j++)
+                open = open || (bufs[j]->abs && !strcmp(bufs[j]->abs, hist[i].path));
+            if (open)
+                continue;
+            menu_name(recent[k], sizeof recent[k], k + 1, hist[i].path, "");
+            file[n++] = (MItem){C_RECENT + i, recent[k++], "", hist[i].path};
+        }
+        if (k)
+            file[n++] = (MItem){0, NULL, NULL, NULL};
+        file[n++] = (MItem){C_EXIT, "E&xit", "Ctrl+Q", "Leave the editor"};
+        *res = file;
+        return n;
+    }
     view[n++] = (MItem){C_NUMBERS, "&Line Numbers", "", "Show the number of each line"};
     view[n++] = (MItem){C_SYNTAX, "&Syntax Colors", "", "Color the code by its type"};
+    view[n++] = (MItem){C_WRAP, "&Word Wrap", "Alt+Z", "Continue long lines on the next row"};
+    view[n++] = (MItem){0, NULL, NULL, NULL};
+    view[n++] = (MItem){C_SPLIT, "S&plit Window", "F4", "Show two windows, or one again"};
+    view[n++] = (MItem){C_OTHER, "&Other Window", "F7", "Go to the other window"};
+    view[n++] = (MItem){C_TAIL, "&Follow File", "", "Show new lines as the file grows, like tail -f"};
     view[n++] = (MItem){0, NULL, NULL, NULL};
     view[n++] = (MItem){C_NEXTFILE, "&Next File", "F6", "Go to the next open file"};
     for (int i = 0; i < nbuf; i++) {
-        const char *s = base_name(title_of(bufs[i]));
-        int w = 0, k = 0, l = (int)strlen(s);
-        while (k < l && w < 24 && k < 70) { /* whole characters only */
-            uint32_t c;
-            k += dec(s + k, l - k, &c);
-            w += cwidth(c);
-        }
-        char t[80];
-        snprintf(t, sizeof t, "%.*s", k, s);
-        for (char *q = t; *q; q++) /* & would mark a hot letter */
-            *q = *q == '&' ? '+' : *q;
-        snprintf(name[i], sizeof name[i], "%s%d %s%s", i < 9 ? "&" : "", i + 1, t, is_dirty(bufs[i]) ? " *" : "");
+        menu_name(name[i], sizeof name[i], i + 1, title_of(bufs[i]), is_dirty(bufs[i]) ? " *" : "");
         snprintf(key[i], sizeof key[i], i < 9 ? "Alt+%d" : "", i + 1);
         view[n++] = (MItem){C_FILE + i, name[i], key[i], "Go to this file"};
     }
@@ -3962,6 +5414,9 @@ static bool cmd_checked(int c)
     const Buf *b = cur();
     switch (c) {
     case C_NUMBERS: return cfg.numbers;
+    case C_WRAP: return cfg.wrap;
+    case C_SPLIT: return split;
+    case C_TAIL: return b->tail;
     case C_SYNTAX: return cfg.syntax;
     case C_BLUE: case C_DARK: case C_LIGHT: return cfg.theme == c - C_BLUE;
     case C_SPACES: return b->spaces;
@@ -4090,14 +5545,28 @@ static int run_menu(int m, bool open)
 
 static void mouse_event(Buf *b, const Ev *e)
 {
-    enum { D_NONE, D_TEXT, D_BAR };
+    enum { D_NONE, D_TEXT, D_BAR, D_SPLIT };
     static int drag;
-    int h = text_h(), x0 = text_x(b);
+    /* is the mouse over the window that is not active? */
+    bool in_other = split_on() && e->my >= 1 && e->my < H - 1 && (e->my >= 2 + upper_rows()) != active;
     if (e->m == M_WHEELUP || e->m == M_WHEELDOWN) {
-        b->top = clamp(b->top + (e->m == M_WHEELUP ? -3 : 3), 0, imax(b->n - h, 0));
-        b->follow = false;
+        if (in_other)
+            other_window();
+        scroll_rows(cur(), e->m == M_WHEELUP ? -3 : 3);
+        cur()->follow = false;
+        if (in_other)
+            other_window();
         return;
     }
+    if (e->m == M_DOWN && split_on() && e->my == 2 + upper_rows()) {
+        drag = D_SPLIT; /* the border between the windows */
+        return;
+    }
+    if (e->m == M_DOWN && in_other) {
+        other_window();
+        b = cur();
+    }
+    int h = text_h(), y0 = text_y();
     if (e->m == M_UP) {
         drag = D_NONE;
         return;
@@ -4119,25 +5588,27 @@ static void mouse_event(Buf *b, const Ev *e)
             b->follow = false;
             return;
         }
-        if (e->mx == W - 1 && e->my >= 2 && e->my < 2 + h) {
-            if (e->my == 2 || e->my == 1 + h) {
-                move_lines(b, e->my == 2 ? -1 : 1);
-                clear_sel(b);
-                b->follow = true;
+        if (e->mx == W - 1 && e->my >= y0 && e->my < y0 + h) {
+            if (e->my == y0 || e->my == y0 + h - 1) {
+                scroll_rows(b, e->my == y0 ? -1 : 1);
+                b->follow = false;
                 return;
             }
             drag = D_BAR;
-        } else if (e->my >= 2 && e->my < 2 + h && e->mx < W - 1) {
+        } else if (e->my >= y0 && e->my < y0 + h && e->mx < W - 1) {
             drag = D_TEXT;
         }
     }
     if (drag == D_BAR && h > 3) {
-        int r = clamp(e->my - 3, 0, h - 3);
-        b->top = (int)((int64_t)r * imax(b->n - h, 0) / (h - 3));
+        int r = clamp(e->my - y0 - 1, 0, h - 3);
+        b->top = (int)((int64_t)r * imax(cfg.wrap ? b->n - 1 : b->n - h, 0) / (h - 3));
+        b->topx = 0;
         b->follow = false;
+    } else if (drag == D_SPLIT && split_on()) {
+        split_rows = clamp(e->my - 2, 2, H - 7);
     } else if (drag == D_TEXT) {
-        int y = clamp(b->top + e->my - 2, 0, b->n - 1);
-        Pos p = {y, col_to_x(ln(b, y), imax(e->mx - x0, 0) + b->left)};
+        Pos p = screen_pos(b, e->mx, e->my);
+        int y = p.y;
         bool more = e->m == M_DRAG || (e->mod & SHIFT);
         if (more && !b->sel)
             b->an = b->c;
@@ -4182,15 +5653,17 @@ static bool move_key(Buf *b, const Ev *e)
     const Line *l = ln(b, b->c.y);
     bool vertical = false;
     switch (e->key) {
-    case K_UP: move_lines(b, -1); vertical = true; break;
-    case K_DOWN: move_lines(b, 1); vertical = true; break;
-    case K_PGUP: b->top = imax(b->top - page, 0); move_lines(b, -page); vertical = true; break;
-    case K_PGDN: b->top = clamp(b->top + page, 0, imax(b->n - text_h(), 0)); move_lines(b, page); vertical = true; break;
+    case K_UP: move_rows(b, -1); vertical = true; break;
+    case K_DOWN: move_rows(b, 1); vertical = true; break;
+    case K_PGUP: scroll_rows(b, -page); move_rows(b, -page); vertical = true; break;
+    case K_PGDN: scroll_rows(b, page); move_rows(b, page); vertical = true; break;
     case K_LEFT: b->c = ctrl ? word_left(b, b->c) : step_left(b, b->c); break;
     case K_RIGHT: b->c = ctrl ? word_right(b, b->c) : step_right(b, b->c); break;
     case K_HOME:
         if (ctrl) {
             set_pos(b, 0, 0);
+        } else if (cursor_row(b).x > 0 && b->c.x != cursor_row(b).x) { /* wrapped: the start of the row */
+            b->c.x = cursor_row(b).x;
         } else { /* first the start of the text, then the start of the line */
             int k = 0;
             while (k < (int)l->len && (l->s[k] == ' ' || l->s[k] == '\t'))
@@ -4198,7 +5671,14 @@ static bool move_key(Buf *b, const Ev *e)
             b->c.x = b->c.x == k ? 0 : k;
         }
         break;
-    case K_END: set_pos(b, ctrl ? b->n - 1 : b->c.y, INT_MAX); break;
+    case K_END: {
+        int end = ctrl ? -1 : row_end(b, l, cursor_row(b).x);
+        end = end < 0 ? INT_MAX : prev_char(l->s, end);
+        if (!ctrl && end == b->c.x) /* at the end of a wrapped row: to the end of the line */
+            end = INT_MAX;
+        set_pos(b, ctrl ? b->n - 1 : b->c.y, end);
+        break;
+    }
     default: break;
     }
     if (extend && !b->sel) {
@@ -4218,9 +5698,10 @@ static void handle(const Ev *e)
 {
     Buf *b = cur();
     int k = e->key, c = C_NONE;
-    if (k == K_RESIZE)
+    if (k == K_RESIZE || k == K_TICK)
         return;
-    message[0] = 0;
+    if (k != K_MOUSE || e->m != M_UP) /* the click that gave the message ends with M_UP */
+        message[0] = 0;
     if (k == K_MOUSE) {
         mouse_event(b, e);
         return;
@@ -4237,11 +5718,13 @@ static void handle(const Ev *e)
             return;
         }
         if (k >= '1' && k <= '9' && k - '1' < nbuf) {
-            curbuf = k - '1';
+            set_cur(k - '1');
             return;
         }
         if (k == 'x')
             c = C_EXIT;
+        if (k == 'z')
+            c = C_WRAP;
         for (int i = 0; i < LEN(MENU_TITLE) && !c; i++)
             if (hot_letter(MENU_TITLE[i]) == k)
                 c = run_menu(i, true);
@@ -4251,6 +5734,7 @@ static void handle(const Ev *e)
     }
     switch (k) {
     case K_ESC:
+        show_matches = false;
         if (b->mark) {
             clear_sel(b);
             return;
@@ -4283,7 +5767,10 @@ static void handle(const Ev *e)
     case K_F2: case CT('s'): c = C_SAVE; break;
     case K_F3: c = e->mod & SHIFT ? C_PREV : C_NEXT; break;
     case K_F13: c = C_PREV; break; /* PuTTY: Shift+F3 */
+    case K_F4: c = C_SPLIT; break;
     case K_F6: c = C_NEXTFILE; break;
+    case K_F7: c = C_OTHER; break;
+    case CT('b'): c = C_BRACKET; break;
     case CT('n'): c = C_NEW; break;
     case CT('o'): c = C_OPEN; break;
     case CT('w'): c = C_CLOSE; break;
@@ -4396,7 +5883,8 @@ static const char USAGE[] =
     "\n"
     "  +LINE               put the cursor on this line of the next file\n"
     "  -                   read the text from standard input\n"
-    "  -t, --theme NAME    blue, dark or light\n"
+    "  -f, --follow        show new lines as the files grow, like tail -f\n"
+    "  -t, --theme NAME    dark, blue or light\n"
     "      --color MODE    auto, true, 256, 16 or none\n"
     "      --ascii         do not use line drawing characters\n"
     "      --unicode       use them whatever the locale is\n"
@@ -4404,7 +5892,21 @@ static const char USAGE[] =
     "  -h, --help          this help\n"
     "  -V, --version       version\n"
     "\n"
-    "Settings are kept in ~/.config/dcedit/config.\n";
+    "Settings are kept in ~/.config/dcedit/config, backups of unsaved text in\n"
+    "~/.local/state/dcedit.\n";
+
+/* dcedit --write-file PATH: saves standard input; started through sudo */
+static int write_file(const char *path)
+{
+    char *s;
+    size_t n;
+    Buf *b = buf_new();
+    bool ok = read_all(0, 0, &s, &n) && buf_fill(b, s, n, false) && buf_save(b, path);
+    if (!ok)
+        fprintf(stderr, "dcedit: cannot write %s: %s\n", path, strerror(errno));
+    buf_free(b);
+    return ok ? 0 : 1;
+}
 
 static void fail(const char *f, const char *a)
 {
@@ -4423,9 +5925,12 @@ int main(int argc, char **argv)
     const char *start_dir = NULL;
     char problem[300] = "";
     int line = 0;
-    bool opts = true;
+    bool opts = true, follow = false;
+    if (argc == 3 && !strcmp(argv[1], "--write-file"))
+        return write_file(argv[2]);
     term_detect();
     config_load();
+    history_load();
     for (int pass = 0; pass < 2; pass++) { /* options first, then files */
         opts = true;
         for (int i = 1; i < argc; i++) {
@@ -4439,7 +5944,7 @@ int main(int argc, char **argv)
                 } else if (theme) {
                     cfg.theme = theme_find(argv[++i]);
                     if (cfg.theme < 0)
-                        fail("unknown theme '%s' (blue, dark, light)", argv[i]);
+                        fail("unknown theme '%s' (dark, blue, light)", argv[i]);
                 } else if (color) {
                     const char *v = argv[++i];
                     int m = -1;
@@ -4450,6 +5955,8 @@ int main(int argc, char **argv)
                         color_mode = m;
                     else if (strcmp(v, "auto"))
                         fail("unknown color mode '%s' (auto, true, 256, 16, none)", v);
+                } else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) {
+                    follow = true;
                 } else if (!strcmp(a, "--ascii")) {
                     ascii_only = true;
                 } else if (!strcmp(a, "--unicode")) {
@@ -4480,7 +5987,7 @@ int main(int argc, char **argv)
                 if (isatty(0))
                     fail("%s", "nothing is piped to standard input");
                 Buf *b = buf_new();
-                if (!read_all(0, 0, &s, &n) || !buf_fill(b, s, n))
+                if (!read_all(0, 0, &s, &n) || !buf_fill(b, s, n, false))
                     fail("cannot read standard input: %s", strerror(errno));
                 b->lang = lang_find(b);
                 b->saved = -1; /* ask before it is lost */
@@ -4513,6 +6020,17 @@ int main(int argc, char **argv)
     term_start();
     for (int i = 0; i < nbuf; i++) /* +LINE: the window size is known now */
         bufs[i]->top = bufs[i]->c.y ? imax(bufs[i]->c.y - text_h() / 2, 0) : 0;
+    for (int i = 0; i < nbuf; i++)
+        if (bufs[i]->path || (nbuf == 1 && !is_dirty(bufs[i]))) {
+            curbuf = i;
+            backup_offer(bufs[i]);
+        }
+    curbuf = 0;
+    for (int i = 0; i < nbuf && follow; i++)
+        if (bufs[i]->exists && !is_dirty(bufs[i])) {
+            bufs[i]->tail = true;
+            to_end(&bufs[i]->c, bufs[i]);
+        }
     if (start_dir) {
         char p[PATH_MAX];
         if (file_dialog(false, start_dir, NULL, p, sizeof p))
@@ -4524,13 +6042,24 @@ int main(int argc, char **argv)
             screen_flush();
         }
         Ev e;
+        in_editor = true;
         get_event(&e);
+        in_editor = false;
         handle(&e);
     }
     term_restore();
+    for (int i = 0; i < nbuf; i++) {
+        backup_remove(bufs[i]);
+        if (i != curbuf)
+            history_note(bufs[i]);
+    }
+    history_note(cur());
 #ifdef __SANITIZE_ADDRESS__ /* let the leak checker see only real leaks */
     for (int i = 0; i < nbuf; i++)
         buf_free(bufs[i]);
+    while (nhist)
+        history_drop(nhist - 1);
+    free(match);
     free(back), free(front), free(out.s), free(paste.s), free(clip.s), free(folded.s);
     back = front = NULL;
 #endif

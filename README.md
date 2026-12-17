@@ -1,11 +1,11 @@
 # dcedit
 
 A text editor in the style of MS-DOS Edit for Linux terminals, written in plain
-C. It has the menus, dialogs, shadows and the blue screen of the original, and
-the keys people know today, such as Ctrl+S and Ctrl+C. It is made for use over
-SSH and needs nothing but libc: no ncurses and no terminfo.
+C. It has the menus, dialogs, shadows and two windows of the original, and the
+keys people know today, such as Ctrl+S and Ctrl+C. It is made for use over SSH
+and needs nothing but libc: no ncurses and no terminfo.
 
-![The editor, a menu, the Open dialog and the dark theme](preview.png)
+![Searching, two windows, the File menu and the blue theme](preview.png)
 
 ## Build
 
@@ -28,6 +28,7 @@ dcedit notes.txt app.conf       # one or more files
 dcedit +42 main.c               # put the cursor on line 42
 dcedit /etc                     # choose a file from a directory
 dmesg | dcedit -                # edit the output of a command
+dcedit -f /var/log/syslog       # follow a log, like tail -f
 ssh -t server dcedit file.txt   # run it on another machine
 EDITOR=dcedit git commit        # as the editor of other programs
 ```
@@ -43,22 +44,49 @@ each menu item.
 | `Ctrl+X` `Ctrl+C` `Ctrl+V` `Ctrl+A` | cut, copy, paste, select all |
 | `Shift`+arrows, or `F8` and then arrows | select |
 | `Ctrl+F` `F3` `Shift+F3` `Ctrl+R` | find, next, previous, replace |
-| `Ctrl+G` | go to a line |
+| `Ctrl+G` `Ctrl+B` | go to a line, or to the matching bracket |
 | `Ctrl+K` `Ctrl+D` | delete or duplicate the line |
 | `Tab` `Shift+Tab` | indent the selected lines, or undo it |
 | `F6`, `Alt+1` to `Alt+9` | switch between open files |
+| `F4` `F7` | split the window, go to the other window |
+| `Alt+Z` | wrap long lines |
 
 The mouse works in the menus, dialogs, text and scroll bar. Hold `Shift` to
 select with the mouse as the terminal does, or start with `--no-mouse`.
 
 | Option | |
 |---|---|
-| `-t`, `--theme NAME` | `blue`, `dark` or `light` |
+| `-f`, `--follow` | show new lines as the files grow |
+| `-t`, `--theme NAME` | `dark` (the default), `blue` or `light` |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
 | `--ascii`, `--unicode` | draw lines with ASCII or with line characters |
 | `--no-mouse` | leave the mouse to the terminal |
 
 The choices of the Options and View menus are kept in `~/.config/dcedit/config`.
+Two settings are only in that file: `backup = 30` is the number of seconds
+between backups of unsaved text, and `history = no` stops dcedit from remembering
+recent files. `0` as the number of seconds turns the timed backups off.
+
+## Features
+
+- **Search** shows all matches in color while you type, and tells which of them
+  you are at. Regular expressions are the extended ones of POSIX, and also `\w`,
+  `\d` and `\t`. In the replacement `\1` to `\9` are the groups, `\0` is the whole
+  match and `\n` starts a new line.
+- **Two windows** show two files, or two places of the same file. Drag the border
+  between them with the mouse to change their size.
+- **Files you may not write to** can be saved with sudo. It asks for the password
+  itself; dcedit never sees it. Only the saving runs as root.
+- **Unsaved text is backed up** every 30 seconds to `~/.local/state/dcedit`. After
+  a crash, a power cut or a lost SSH connection dcedit offers it when you open the
+  file again. The backup is removed when you save or close the file.
+- **Changes by other programs** are noticed. If you have no unsaved changes, the
+  file is read again, and `Ctrl+Z` brings the old text back. Otherwise nothing is
+  lost: File, Reload reads the file when you want it.
+- **Recent files** are in the File menu, and a file opens where you left it.
+- **Following a log** works with View, Follow File as well. It also handles a log
+  that is cut short or replaced by logrotate. Move up to read in peace, and to the
+  end with `Ctrl+End` to follow again.
 
 ## Good to know
 
@@ -72,11 +100,11 @@ The choices of the Options and View menus are kept in `~/.config/dcedit/config`.
   one, so a full disk does not destroy the file. Permissions, the owner and
   symbolic links are kept. If that is not possible, for example with hard links,
   the file is written in place. dcedit warns if another program has changed it.
-- **Lost connections.** If SSH breaks, unsaved changes are kept in `NAME.save`.
 - **Syntax colors** cover about 20 file types and are deliberately simple.
-- **Limits.** The whole file is kept in memory, a line can be at most 256 MB, and
-  long lines are not wrapped. Searching looks for plain text, one line at a time.
+- **Limits.** The whole file is kept in memory, a line can be at most 256 MB.
+  Searching works on one line at a time.
 
 Only the cells that change are sent to the terminal. Typing a letter takes about
-200 bytes, scrolling by a line about 300, and an idle editor uses no CPU. A file
+200 bytes and scrolling by a line about 300. An idle editor only looks once a
+second whether the file has changed, which takes practically no CPU. A file
 of 110 MB opens in about 0.2 seconds on a desktop computer.

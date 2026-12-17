@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for dcedit: runs it in tmux, sends keys and checks the screen and the
 files.  Usage: test_dcedit.py ./dcedit-debug"""
-import os, random, shutil, signal, subprocess, sys, tempfile, time
+import glob, os, pty, random, re, shutil, signal, subprocess, sys, tempfile, time
 
 BIN = os.path.abspath(sys.argv[1])
 TMP = tempfile.mkdtemp(prefix="dcedit-test-")
@@ -17,7 +17,7 @@ class Ed:
     def __init__(self, *args, w=80, h=24, env="", pre=""):
         self.log = os.path.join(TMP, "stderr")
         open(self.log, "w").close()
-        cmd = "%s env XDG_CONFIG_HOME=%s/cfg HOME=%s LANG=C.UTF-8 %s %s %s 2>%s; echo EXIT=$?; sleep 60" % (
+        cmd = "%s env -u XDG_STATE_HOME XDG_CONFIG_HOME=%s/cfg HOME=%s LANG=C.UTF-8 %s %s %s 2>%s; echo EXIT=$?; sleep 60" % (
             pre, TMP, TMP, env, BIN, " ".join(args), self.log)
         tmux("kill-server")
         r = tmux("new-session", "-d", "-x", str(w), "-y", str(h), "-c", TMP, cmd)
@@ -56,6 +56,26 @@ class Ed:
             self.raw(b"\x1b[<%d;%d;%dm" % (b, x + 1, y + 1))
         return self
 
+    def click_text(self, text):
+        for y, l in enumerate(self.screen().split("\n")):
+            if text in l:
+                return self.mouse(l.index(text), y)
+        raise AssertionError("no %r on the screen" % text)
+
+    def kill(self, sig=signal.SIGKILL):
+        """kill -9, as if the machine had crashed"""
+        for p in glob.glob("/proc/[0-9]*/environ"):
+            try:
+                if ("HOME=" + TMP + "\0").encode() in open(p, "rb").read() and \
+                        open(p.replace("environ", "comm")).read().startswith("dcedit"):
+                    os.kill(int(p.split("/")[2]), sig)
+            except OSError:
+                pass
+
+    def colors(self):
+        time.sleep(0.12)
+        return tmux("capture-pane", "-p", "-e").stdout.decode()
+
     def screen(self):
         time.sleep(0.12)
         return tmux("capture-pane", "-p").stdout.decode("utf-8", "replace")
@@ -89,6 +109,15 @@ def path(name, data=None):
 def read(name):
     with open(os.path.join(TMP, name), "rb") as f:
         return f.read()
+
+
+def backups():
+    return glob.glob(os.path.join(TMP, ".local/state/dcedit/*.bak"))
+
+
+def config(text):
+    os.makedirs(os.path.join(TMP, "cfg/dcedit"), exist_ok=True)
+    path("cfg/dcedit/config", text)
 
 
 def eq(a, b):
@@ -343,7 +372,7 @@ def test_mouse():
     eq(read("mo"), b"hello \ntwo\nthree\n")
     e.mouse(3, 0)
     e.wait("Save As...")
-    e.mouse(5, 8)
+    e.click_text("Exit")
     s = e.wait("EXIT=")
     assert "EXIT=0" in s
 
@@ -408,8 +437,8 @@ def test_readonly():
     e = Ed("ro")
     assert "[read only]" in e.screen()
     e.text("y").keys("C-s")
-    e.wait("Permission denied")
-    e.keys("Enter")
+    e.wait("You do not have the right")
+    e.keys("Escape")
     e.quit("d")
     eq(read("ro"), b"x\n")
 
@@ -435,13 +464,327 @@ def test_hangup_keeps_work():
     e.screen()
     tmux("kill-server")
     end = time.time() + 5
-    while time.time() < end and not os.path.exists(path("hu.save")):
+    while time.time() < end and not backups():
         time.sleep(0.05)
     time.sleep(0.2)
-    eq(read("hu.save"), b"precious x\n")
     eq(read("hu"), b"x\n")
-    e = Ed("hu")
-    e.wait("Unsaved work from an interrupted session is in hu.save", "hu.save")
+    e = Ed("hu", w=81)
+    e.wait("An interrupted session left unsaved changes to")
+    e.keys("r")
+    e.wait("precious x")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("hu"), b"precious x\n")
+    assert not backups()
+    e.quit()
+
+
+def test_automatic_backup():
+    config("backup = 1\n")
+    path("ab", "yö\r\n".encode("latin-1"))
+    e = Ed("ab")
+    e.text("one ")
+    time.sleep(1.6)
+    assert len(backups()) == 1
+    assert os.stat(backups()[0]).st_mode & 0o777 == 0o600
+    e.kill()
+    e = Ed("ab")
+    e.wait("An interrupted session")
+    e.keys("n")  # not now: it is offered again
+    e.quit()
+    e = Ed("ab")
+    e.wait("An interrupted session")
+    e.keys("Enter")
+    e.wait("one yö")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("ab"), "one yö\r\n".encode("latin-1"))
+    assert not backups()
+    e.text("two ")
+    time.sleep(1.6)
+    assert backups()
+    e.quit("d")
+    assert not backups()
+    e = Ed()  # a text without a name
+    e.text("nameless")
+    time.sleep(1.6)
+    e.kill()
+    e = Ed()
+    e.wait("An interrupted session")
+    e.keys("Enter")
+    e.wait("nameless")
+    e.quit("d")
+    assert not backups()
+
+
+def test_other_session_is_not_recovered():
+    config("backup = 1\n")
+    path("os", "x\n")
+    pid, fd = pty.fork()
+    if not pid:
+        os.environ.update(HOME=TMP, XDG_CONFIG_HOME=TMP + "/cfg", TERM="xterm")
+        os.environ.pop("XDG_STATE_HOME", None)
+        os.execv(BIN, ["dcedit", path("os")])
+    time.sleep(0.5)
+    os.write(fd, b"abc")
+    time.sleep(1.6)
+    e = Ed("os")
+    s = e.screen()
+    assert "Another dcedit" in s and "abc" not in s, s
+    e.quit()
+    assert backups()
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    os.close(fd)
+
+
+def test_sudo():
+    if os.getuid() == 0:
+        return
+    os.makedirs(os.path.join(TMP, "fakebin"), exist_ok=True)
+    p = path("root.conf", "old\n")
+    path("fakebin/sudo", """#!/bin/sh
+printf 'Password: ' > /dev/tty
+read p < /dev/tty
+[ "$p" = good ] || { echo 'Sorry, try again.'; exit 1; }
+[ "$1" = -- ] && shift
+for f; do :; done
+chmod 644 "$f"
+"$@"
+r=$?
+chmod 444 "$f"
+exit $r
+""")
+    os.chmod(path("fakebin/sudo"), 0o755)
+    os.chmod(p, 0o444)
+    e = Ed("root.conf", env="PATH=%s/fakebin:/usr/bin:/bin" % TMP)
+    e.text("new ").keys("C-s")
+    e.wait("Save with sudo")
+    e.keys("u")
+    e.wait("Password:")
+    e.text("bad").keys("Enter")
+    e.wait("Press Enter to go back")
+    e.keys("Enter")
+    e.wait("Not saved")
+    eq(read("root.conf"), b"old\n")
+    e.keys("C-s", "Enter")
+    e.wait("Password:")
+    e.text("good").keys("Enter")
+    e.wait("Saved root.conf")
+    eq(read("root.conf"), b"new old\n")
+    e.text("more ")
+    assert "more " in e.screen() and "root.conf *" in e.screen()
+    e.quit("d")
+
+
+def test_default_theme_is_dark():
+    path("d", "x\n")
+    e = Ed("--color", "256", "d")
+    assert "48;5;234" in e.colors()
+    e.quit()
+
+
+def test_word_wrap():
+    long = " ".join("word%03d" % i for i in range(60))
+    path("wr", "first\n" + long + "\nlast\n")
+    e = Ed("wr", w=60)
+    assert "last" in e.screen()
+    e.keys("M-z")
+    s = e.screen()
+    assert "word006 \n" in re.sub(r" +[^ \w\n]\n", " \n", s) or "word006" in s.split("\n")[3], s
+    assert "word059" in s and "last" in s, s
+    for i in range(60):
+        assert "word%03d" % i in s, s  # no word is cut
+    e.keys("Down", "Down")  # the second row of the long line
+    x, y = e.cursor()
+    assert (x, y) == (1, 4) and "Line:2 " in e.screen()
+    e.keys("End")
+    assert e.cursor()[1] == 4
+    e.keys("Home")
+    assert e.cursor() == (1, 4)
+    e.text("NEW ")
+    e.keys("C-End", "Up", "Up")
+    assert "Line:2 " in e.screen()
+    e.mouse(1, 5)
+    assert e.cursor() == (1, 5)
+    e.keys("C-s")
+    e.wait("Saved")
+    assert b"NEW " in read("wr") and read("wr").count(b"\n") == 3
+    e.quit()
+    path("wl", "x" * 5000 + "\n" + "end\n")
+    e = Ed("wl", w=60)  # wrapping is remembered
+    e.keys("NPage", "NPage", "NPage", "NPage", "Down")
+    assert "Line:1 " in e.screen()
+    e.keys("C-End")
+    s = e.screen()
+    assert "end" in s and "xxx" in s
+    e.keys("PPage", "PPage", "PPage", "PPage", "PPage", "PPage", "PPage")
+    assert e.cursor()[1] == 2 and "Line:1 " in e.screen()
+    e.quit()
+
+
+def test_matches_are_shown():
+    path("ma", "foo bar Foo\nbar\nfoo\n")
+    e = Ed("--color", "256", "ma")
+    e.keys("C-f").text("foo")
+    assert "48;5;222" in e.colors()  # already while typing
+    e.keys("Enter")
+    e.wait("Match 1 of 3")
+    e.keys("F3")
+    e.wait("Match 2 of 3")
+    e.raw(b"\x1b[1;2R")
+    e.wait("Match 1 of 3")
+    assert "48;5;222" in e.colors()
+    e.keys("Escape", "Escape")
+    assert "48;5;222" not in e.colors()
+    e.quit()
+
+
+def test_regex():
+    path("re", "key=val\nyö 12 äää 345\nkey2=x\n")
+    e = Ed("re")
+    e.keys("C-r").text(r"^(\w+)=(.*)$").keys("Tab").text(r"\2: \1\n-").keys("M-r", "M-a")
+    e.wait("2 replaced")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("re"), "val: key\n-\nyö 12 äää 345\nx: key2\n-\n".encode())
+    e.keys("C-Home", "C-f").text(r" .{3} \d+").keys("Enter")
+    e.wait("Match 1 of 1")
+    assert "Line:3  Col:14" in e.screen()
+    e.keys("C-f").text("(").keys("Enter")
+    e.wait("not valid")
+    e.keys("C-r").text(r"[äö]").keys("Tab").text("<\\0>").keys("Enter")
+    e.wait("Replace this one?")
+    e.keys("r", "s", "a")
+    e.wait("replaced")
+    e.keys("C-s")
+    e.wait("Saved")
+    assert "<ä>" in read("re").decode()
+    e.quit()
+
+
+def test_brackets():
+    path("br.c", "int f(int a) {\n  g(\")\", '}'); /* } */\n}\n")
+    e = Ed("--color", "256", "br.c")
+    e.keys("End")
+    assert "48;5;114" in e.colors()
+    e.keys("C-b")
+    assert "Line:3  Col:1" in e.screen()
+    e.keys("C-b")
+    assert "Line:1  Col:14" in e.screen()
+    e.quit()
+
+
+def test_reload():
+    p = path("rl", "a\nb\nc\n")
+    e = Ed("rl")
+    e.keys("Down", "Down")
+    time.sleep(0.05)
+    path("rl", "new\na\nb\nc\n")
+    s = e.wait("was changed by another program")
+    assert "│new" in s and "Line:4" in s and "rl *" not in s, s  # the cursor stays on its text
+    e.keys("C-z")
+    assert "│new" not in e.screen() and "rl *" in e.screen()
+    e.keys("C-y")
+    assert "rl *" not in e.screen()
+    e.text("X")
+    path("rl", "other\n")
+    s = e.wait("File, Reload")
+    assert "│Xa" in s, s
+    e.keys("M-f", "r")
+    s = e.wait("Read again")
+    assert "other" in s and "Xa" not in s
+    os.unlink(p)
+    e.wait("was deleted by another program")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("rl"), b"other\n")
+    e.quit()
+
+
+def test_follow():
+    p = path("log", "".join("row %d\n" % i for i in range(50)))
+    e = Ed("-f", "log")
+    assert "row 49" in e.screen() and "FOLLOW" in e.screen()
+    with open(p, "ab") as f:
+        f.write("uusi ä".encode()[:-1])
+        f.flush()
+        time.sleep(0.5)
+        f.write("ä".encode()[1:] + b" rivi\nnext\n")
+    s = e.wait("next")
+    assert "uusi ä rivi" in s and "log *" not in s, s
+    e.keys("C-Home")
+    with open(p, "ab") as f:
+        f.write(b"later\n")
+    time.sleep(0.6)
+    assert "later" not in e.screen()  # reading elsewhere is not disturbed
+    e.keys("C-End")
+    e.wait("later")
+    os.rename(p, p + ".1")
+    path("log", "rotated\n")
+    e.wait("rotated")
+    assert "row 4" not in e.screen()
+    e.text("z")
+    assert "FOLLOW" not in e.screen()
+    e.quit("d")
+
+
+def test_recent_files():
+    path("r1.txt", "".join("%d\n" % i for i in range(1, 101)))
+    path("r2.txt", "two\n")
+    e = Ed("+42", "r1.txt")
+    e.keys("Right")
+    e.quit()
+    e = Ed("r2.txt")
+    e.keys("M-f")
+    s = e.wait("r1.txt")
+    assert "1 r1.txt" in s and "1 r2.txt" not in s
+    e.keys("1")
+    e.wait("Line:42  Col:2")
+    e.quit()
+    e = Ed("r1.txt")
+    assert "Line:42  Col:2" in e.screen()
+    e.quit()
+    os.unlink(path("r2.txt"))
+    e = Ed()
+    e.keys("M-f").click_text("r2.txt")
+    e.wait("does not exist any more")
+    e.quit()
+
+
+def test_split():
+    path("s1", "".join("one %d\n" % i for i in range(40)))
+    path("s2", "two\n")
+    e = Ed("s1", "s2")
+    e.keys("F4")
+    s = e.screen()
+    assert s.count("one 3\n") + s.count("one 3 ") == 2, s
+    e.keys("F7", "C-End")
+    s = e.screen()
+    assert "one 39" in s and "one 0" in s
+    e.mouse(1, 2).text("X").keys("Enter")  # the upper window, same file
+    s = e.screen()
+    assert "│X" in s and "one 39" in s and s.count("s1 *") == 2, s
+    e.keys("F7")
+    assert "Line:42" in e.screen()
+    e.keys("F6")
+    s = e.screen()
+    assert "│two" in s and "│one 0" in s
+    e.mouse(5, 5, 65, up=False)
+    s = e.screen()
+    assert "│X" not in s and "one 2" in s and "│two" in s, s  # the wheel moves the other window
+    rows = [i for i, l in enumerate(s.split("\n")) if l.startswith("├")][0]
+    e.mouse(10, rows, up=False).mouse(10, rows + 4, 32)
+    s = e.screen()
+    assert [i for i, l in enumerate(s.split("\n")) if l.startswith("├")][0] == rows + 4
+    e.keys("C-w")
+    s = e.screen()
+    assert "two" not in s and s.count(" s1 *") == 2
+    e.keys("F4")
+    assert "├" not in e.screen()
+    e.keys("F4", "C-w", "d")
+    s = e.screen()
+    assert s.count("Untitled") == 2
     e.quit()
 
 
@@ -460,7 +803,8 @@ def test_small_windows():
     for w, h in ((1, 1), (2, 2), (10, 3), (20, 6), (30, 8), (200, 60)):
         e = Ed("sm")
         tmux("resize-window", "-x", str(w), "-y", str(h))
-        for k in ("Down", "C-f", "Escape", "C-o", "Escape", "M-f", "Escape", "F1", "Escape", "C-End", "M-v", "Escape"):
+        for k in ("Down", "C-f", "Escape", "C-o", "Escape", "M-f", "Escape", "F1", "Escape", "C-End", "M-v", "Escape",
+                  "F4", "Down", "F7", "M-z", "Up", "M-o", "Escape", "M-z", "F4"):
             e.keys(k)
         tmux("resize-window", "-x", "80", "-y", "24")
         e.wait("F1=Help")
@@ -470,7 +814,7 @@ def test_small_windows():
 def test_colors():
     path("c.c", "/* a\n b */ int x = 1; // y\n")
     for mode, want in (("true", "48;2;0;0;170"), ("256", "48;5;19"), ("16", "44")):
-        e = Ed("--color", mode, "c.c")
+        e = Ed("--theme", "blue", "--color", mode, "c.c")
         tmux("set", "-g", "default-terminal", "tmux-256color")
         e.screen()
         s = tmux("capture-pane", "-p", "-e").stdout.decode()
@@ -497,10 +841,16 @@ def test_random_keys():
         moves += [m[:2] + b"1;2" + m[2:] for m in moves[:6]] + [b"\x1b[1;5C", b"\x1b[1;6D", b"\x1b[1;5H", b"\x1b[1;6F"]
         edits = [b"a", b" ", "ä".encode(), b"\r", b"\x7f", b"\x1b[3~", b"\x0b", b"\x04", b"\t", b"\x1b[Z", b"\x18",
                  b"\x03", b"\x16", b"\x1b[2~", b"\x1b\x7f", b"\x1b[3;5~", b"\x1a", b"\x19", b"\x1b[200~x\ny\x1b[201~",
-                 b"\x1b[<0;9;9M", b"\x1b[<32;20;12M", b"\x1b[<0;20;12m", b"\x1b[<64;5;5M", b"\x1b[<65;5;5M"]
+                 b"\x1bz", b"\x1bOS", b"\x1b[18~", b"\x02", b"\x1b[<0;9;13M", b"\x1b[<0;9;9M", b"\x1b[<32;20;12M",
+                 b"\x1b[<0;20;12m", b"\x1b[<64;5;5M",
+                 b"\x1b[<65;5;5M", b"\x1b[<65;5;18M"]
         for _ in range(40):
             e.raw(b"".join(rnd.choice(moves if rnd.random() < .5 else edits) for _ in range(40)))
-        e.wait("F1=Help", "Line:")
+            e.wait("F1=Help", "Line:")
+            a = e.colors()
+            e.kill(signal.SIGWINCH)  # everything is drawn again
+            b = e.colors()
+            assert a == b, a + b
         for _ in range(12):
             e.raw(b"\x1a" * 200)
         s = e.wait("Nothing to undo")
@@ -517,7 +867,8 @@ def main():
     for name, f in list(globals().items()):
         if not name.startswith("test_") or (only and name[5:] not in only):
             continue
-        shutil.rmtree(os.path.join(TMP, "cfg"), ignore_errors=True)
+        for d in ("cfg", ".local"):
+            shutil.rmtree(os.path.join(TMP, d), ignore_errors=True)
         count += 1
         try:
             f()
