@@ -19,9 +19,15 @@ The File menu with the recent files.
 
 ![The File menu](screenshots/menu.png)
 
-The blue theme, with three lines selected.
+What has changed since the last save.
+
+![The list of changes](screenshots/changes.png)
+
+The blue theme, with three lines selected, and the amber monitor.
 
 ![The blue theme](screenshots/blue.png)
+
+![The amber theme](screenshots/amber.png)
 
 ## Build
 
@@ -62,10 +68,14 @@ each menu item.
 | `Ctrl+F` `F3` `Shift+F3` `Ctrl+R` | find, next, previous, replace |
 | `Ctrl+G` `Ctrl+B` | go to a line, or to the matching bracket |
 | `Ctrl+K` `Ctrl+D` | delete or duplicate the line |
+| `Alt+Up` `Alt+Down` | move the line or the selected lines |
+| `Ctrl+/` | make the lines comments, or text again |
 | `Tab` `Shift+Tab` | indent the selected lines, or undo it |
 | `F6`, `Alt+1` to `Alt+9` | switch between open files |
 | `F4` `F7` | split the window, go to the other window |
 | `Alt+Z` | wrap long lines |
+| `Alt+C` `Alt+N` `Alt+P` | show the changes, go to the next or previous one |
+| `F9` `F5` | record a macro, play it |
 
 The mouse works in the menus, dialogs, text and scroll bar. Hold `Shift` to
 select with the mouse as the terminal does, or start with `--no-mouse`.
@@ -73,7 +83,7 @@ select with the mouse as the terminal does, or start with `--no-mouse`.
 | Option | |
 |---|---|
 | `-f`, `--follow` | show new lines as the files grow |
-| `-t`, `--theme NAME` | `dark` (the default), `blue` or `light` |
+| `-t`, `--theme NAME` | `dark` (the default), `blue`, `light`, `green` or `amber` |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
 | `--ascii`, `--unicode` | draw lines with ASCII or with line characters |
 | `--no-mouse` | leave the mouse to the terminal |
@@ -93,6 +103,16 @@ recent files. `0` as the number of seconds turns the timed backups off.
   between them with the mouse to change their size.
 - **Files you may not write to** can be saved with sudo. It asks for the password
   itself; dcedit never sees it. Only the saving runs as root.
+- **Changes since the last save** are marked at the left edge: `+` a new line, `~` a
+  changed line, `-` lines were deleted above this one. `Alt+C` compares the text with
+  the file on the disk and can put back the old text of a single change. View, Change
+  Marks hides the marks.
+- **Macros.** `F9` records your keys until you press it again, and `F5` plays them.
+  Tools, Play Many Times repeats them a number of times or to the end of the file.
+  `Ctrl+Z` takes back all that a macro did, and `Esc` stops it. Clicks of the mouse are
+  not recorded, and the macro is forgotten when you leave the editor.
+- **Comments.** `Ctrl+/` knows the comment marks of the file type, and uses `#` if it
+  does not know the type.
 - **Unsaved text is backed up** every 30 seconds to `~/.local/state/dcedit`. After
   a crash, a power cut or a lost SSH connection dcedit offers it when you open the
   file again. The backup is removed when you save or close the file.

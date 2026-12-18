@@ -140,7 +140,7 @@ def test_type_and_save_as():
 def test_layout():
     path("a.txt", "abc\n")
     s = Ed("a.txt").screen().split("\n")
-    assert s[0].startswith("  File  Edit  Search  View  Options  Help"), s[0]
+    assert s[0].startswith("  File  Edit  Search  View  Tools  Options  Help"), s[0]
     assert s[1][0] == "┌" and s[1][79] == "┐" and " a.txt " in s[1]
     assert s[2].startswith("│abc") and s[2][79] == "↑"
     assert s[22][0] == "└" and "Line:1  Col:1" in s[23]
@@ -690,7 +690,7 @@ def test_reload():
     e.text("X")
     path("rl", "other\n")
     s = e.wait("File, Reload")
-    assert "│Xa" in s, s
+    assert "~Xa" in s, s
     e.keys("M-f", "r")
     s = e.wait("Read again")
     assert "other" in s and "Xa" not in s
@@ -764,7 +764,7 @@ def test_split():
     assert "one 39" in s and "one 0" in s
     e.mouse(1, 2).text("X").keys("Enter")  # the upper window, same file
     s = e.screen()
-    assert "│X" in s and "one 39" in s and s.count("s1 *") == 2, s
+    assert "+X" in s and "one 39" in s and s.count("s1 *") == 2, s
     e.keys("F7")
     assert "Line:42" in e.screen()
     e.keys("F6")
@@ -772,7 +772,7 @@ def test_split():
     assert "│two" in s and "│one 0" in s
     e.mouse(5, 5, 65, up=False)
     s = e.screen()
-    assert "│X" not in s and "one 2" in s and "│two" in s, s  # the wheel moves the other window
+    assert "+X" not in s and "one 2" in s and "│two" in s, s  # the wheel moves the other window
     rows = [i for i, l in enumerate(s.split("\n")) if l.startswith("├")][0]
     e.mouse(10, rows, up=False).mouse(10, rows + 4, 32)
     s = e.screen()
@@ -827,6 +827,220 @@ def test_colors():
     e.quit()
 
 
+UP, DOWN, COMMENT = b"\x1b[1;3A", b"\x1b[1;3B", b"\x1f"
+
+
+def test_move_lines():
+    path("mv", "a\nb\nc\nd\n")
+    e = Ed("mv")
+    e.raw(DOWN).raw(DOWN).text("X").keys("C-s")
+    e.wait("Saved")
+    eq(read("mv"), b"b\nc\nXa\nd\n")
+    e.raw(DOWN * 3).keys("C-s")  # stays before the end of the file
+    e.wait("Saved")
+    eq(read("mv"), b"b\nc\nd\nXa\n")
+    e.keys("Up", "S-Up", "S-Up").raw(UP)  # b and c do not move above the start
+    e.keys("C-End").raw(UP).raw(DOWN).keys("C-s")
+    e.wait("Saved")
+    eq(read("mv"), b"b\nc\nd\nXa\n")
+    e.keys("Up", "Up", "S-Up").raw(b"\x1b\x1b[A").text("Z")  # as PuTTY sends it; the selection (c) moves along
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("mv"), b"Zb\nd\nXa\n")
+    e.quit()
+    path("mv", "one\ntwo\nlast")
+    e = Ed("mv")
+    e.raw(DOWN * 2).keys("C-s")
+    e.wait("Saved")
+    eq(read("mv"), b"two\nlast\none")
+    e.raw(UP).keys("C-s")
+    e.wait("Saved")
+    eq(read("mv"), b"two\none\nlast")
+    e.keys("C-z", "C-z", "C-z", "C-s")
+    e.wait("Saved")
+    eq(read("mv"), b"one\ntwo\nlast")
+    e.quit()
+
+
+def test_comments():
+    def toggled(name, data, want, *keys):
+        path(name, data)
+        e = Ed(name)
+        e.keys(*keys).raw(COMMENT).keys("C-s")
+        e.wait("Saved")
+        eq(read(name), want.encode())
+        e.raw(COMMENT).keys("C-s")
+        e.wait("Saved")
+        eq(read(name), data.encode())
+        e.quit()
+
+    toggled("c1.c", "int a;\nint b;\n", "// int a;\nint b;\n")
+    toggled("c2.c", "{\n    a;\n\n\t// b\n        c;\n}\n", "// {\n//     a;\n\n// \t// b\n//         c;\n// }\n", "C-a")
+    toggled("c3.py", "if a:\n    b\n      c\nd\n", "if a:\n    # b\n    #   c\nd\n", "Down", "S-Down", "S-Down")
+    toggled("c4.css", "a { }\n  b  \n", "/* a { } */\n/*   b   */\n", "C-a")
+    toggled("c5.html", "<p>ä</p>\n", "<!-- <p>ä</p> -->\n")
+    toggled("c6", "plain\n", "# plain\n")
+    toggled("c7.sql", "select 1;\n", "-- select 1;\n")
+    for name, data, want in (("d1.conf", ";x\n  #y\n", "x\n  y\n"), ("d2.css", "/**/\n/*a*/\n", "\na\n")):
+        path(name, data)
+        e = Ed(name)
+        e.keys("C-a").raw(COMMENT).keys("C-s")
+        e.wait("Saved")
+        eq(read(name), want.encode())
+        e.quit()
+    path("d3.css", "a\nb /* x */ c\n")
+    e = Ed("d3.css")
+    e.keys("C-a").raw(COMMENT)
+    s = e.wait("Line 2 already has a comment")
+    assert "d3.css *" not in s
+    e.quit()
+    path("d4.diff", "+a\n")
+    e = Ed("d4.diff")
+    e.raw(COMMENT)
+    e.wait("has no comments")
+    e.quit()
+    path("d5.c", "    x\n")  # the cursor stays at its letter, and undo is one step
+    e = Ed("d5.c")
+    e.keys("Home").raw(COMMENT).text("y")
+    assert "~    // yx" in e.screen()
+    e.keys("C-z", "C-z")
+    assert "│    x" in e.screen() and "d5.c *" not in e.screen()
+    e.quit()
+
+
+def test_change_marks():
+    path("cm", "".join("line %d\n" % i for i in range(1, 11)))
+    e = Ed("cm")
+    e.text("x").keys("Down", "Down", "End", "Enter").text("new").keys("Down", "Down", "C-k")
+    s = e.screen().split("\n")
+    assert [l[:8] for l in s[2:9]] == ["~xline 1", "│line 2 ", "│line 3 ", "+new    ", "│line 4 ", "-line 6 ", "│line 7 "], s
+    e.keys("C-Home", "M-n")
+    assert "Line:4" in e.wait("Change 2 of 3")
+    e.keys("M-n", "M-n")
+    assert "Line:1 " in e.wait("Change 1 of 3")
+    e.keys("M-p")
+    assert "Line:6" in e.wait("Change 3 of 3")
+    e.keys("M-p")
+    assert "Line:4" in e.wait("Change 2 of 3")
+    e.keys("M-v", "c")
+    assert "│xline 1" in e.screen()
+    assert "marks = off" in open(os.path.join(TMP, "cfg/dcedit/config")).read()
+    e.keys("M-v", "c", "C-z", "C-z", "C-z", "C-z", "C-z")
+    s = e.screen()
+    assert "│line 1 " in s and "│line 10" in s and "│line 5" in s and "cm *" not in s, s
+    e.keys("M-n")
+    e.wait("Nothing has changed")
+    e.keys("C-End", "Up", "C-k")  # the last line
+    assert "-  " in e.screen()
+    e.keys("C-s")
+    e.wait("Saved")
+    assert "\n-" not in e.screen()
+    e.quit()
+    e = Ed()
+    e.text("abc")
+    assert "│abc" in e.screen()
+    e.keys("M-n")
+    e.wait("has not been saved")
+    e.keys("M-c")
+    e.wait("has not been saved")
+    e.quit("d")
+
+
+def test_show_changes():
+    path("sc", "".join("line %d\n" % i for i in range(1, 41)))
+    e = Ed("sc")
+    e.keys("M-c")
+    e.wait("The text is the same")
+    e.text("x").keys("C-g").text("20").keys("Enter", "C-k", "C-k", "C-End").text("end").keys("M-c")
+    s = e.wait("Changes in sc: +2 -4")
+    assert "Line 39 changed" in s and "2 lines deleted at line 20" in s, s
+    e.keys("Home")
+    s = e.screen()
+    assert re.search(r"│ Line 1 changed +│", s.replace("↑", "│")), s
+    assert "- line 1 " in s and "+ xline 1" in s and "- line 20" in s and "19   line 19" in s and "20   line 22" in s, s
+    e.keys("Tab", "r")
+    s = e.wait("Changes in sc: +2 -2")
+    e.keys("Enter")
+    s = e.screen()
+    assert "Enter=" not in s and "~end" in s and "Line:41" in s, s  # the next one
+    e.keys("M-c", "Home", "r", "r")
+    s = e.wait("The text is the same as on the disk")
+    assert "sc *" not in s
+    e.keys("C-z", "C-z", "C-z", "C-s")  # every change that was taken back can be undone
+    e.wait("Saved")
+    eq(read("sc"), ("xline 1\n" + "".join("line %d\n" % i for i in range(2, 41) if i not in (20, 21)) + "end").encode())
+    e.text("q")
+    path("sc", "other\n")  # compares with what is on the disk now
+    e.keys("M-c")
+    s = e.wait("Changes in sc")
+    assert "- other" in s
+    e.keys("Escape").quit("d")
+
+
+def test_macro():
+    path("ma", "one\ntwo\nthree\nfour\nfive\n")
+    e = Ed("ma")
+    e.keys("F5")
+    e.wait("There is no macro yet")
+    e.keys("F9")
+    assert " REC " in e.wait("Recording")
+    e.raw(b"- ").keys("End").raw(b";").keys("Down", "Home", "F9")
+    e.wait("Recorded 6 keys")
+    e.keys("F5")
+    s = e.screen()
+    assert "- one;" in s and "- two;" in s and "│three" in s, s
+    e.keys("C-z")  # one step
+    s = e.screen()
+    assert "- one;" in s and "│two" in s, s
+    e.keys("C-y", "Down", "Home", "M-t", "m").text("2").keys("Enter")
+    e.wait("Played 2 times")
+    e.keys("M-t", "m", "Tab", "Tab", "Enter")
+    s = e.wait("Played 1 time.")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("ma"), b"- one;\n- two;\n- three;\n- four;\n- five;\n")
+    e.quit()
+    # searches: each match once, also when the macro is ended from the menu
+    path("ma", "a foo b foo\nfoo\n  foo")
+    e = Ed("ma")
+    e.keys("C-Home", "F9", "C-f").text("foo").keys("Enter").text("xfoo").keys("M-t", "r")
+    e.wait("Recorded")
+    e.keys("M-t", "m", "M-e")
+    e.wait("Played")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("ma"), b"a xfoo b xfoo\nxfoo\n  xfoo")
+    e.keys("C-z", "C-s")
+    e.wait("Saved")
+    eq(read("ma"), b"a xfoo b foo\nfoo\n  foo")
+    e.quit()
+    # no movement: once; paste and automatic indentation are kept
+    path("ma", "  x\n")
+    e = Ed("ma")
+    e.keys("C-Home", "End", "F9", "Enter").paste("p\nq").keys("F9", "M-t", "m", "M-e")
+    e.wait("Played once")
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read("ma"), b"  x\n  p\nq\np\nq\n")
+    e.keys("M-t", "m", "C-a").text("99999999").keys("Enter")
+    time.sleep(1)
+    e.keys("Escape")
+    e.wait("Stopped")
+    e.keys("C-z")
+    s = e.wait("│q")  # after a slow comparison the marks come in a pause
+    assert "Line:5" in s and "~" not in s and "ma *" not in s, s
+    e.quit()
+
+
+def test_monitor_themes():
+    path("t.c", "/* a */ int x = 1; // y\n")
+    for theme, letter, rgb in (("green", "g", "48;2;0;23;6"), ("amber", "m", "48;2;25;13;0")):
+        e = Ed("--color", "true", "t.c")
+        e.keys("M-o", letter)
+        assert rgb in e.colors()
+        assert "theme = " + theme in open(os.path.join(TMP, "cfg/dcedit/config")).read()
+        e.quit()
+
 def test_random_keys():
     """Random editing must undo back to the original file."""
     seed = int(os.environ.get("SEED", "7"))
@@ -843,7 +1057,8 @@ def test_random_keys():
                  b"\x03", b"\x16", b"\x1b[2~", b"\x1b\x7f", b"\x1b[3;5~", b"\x1a", b"\x19", b"\x1b[200~x\ny\x1b[201~",
                  b"\x1bz", b"\x1bOS", b"\x1b[18~", b"\x02", b"\x1b[<0;9;13M", b"\x1b[<0;9;9M", b"\x1b[<32;20;12M",
                  b"\x1b[<0;20;12m", b"\x1b[<64;5;5M",
-                 b"\x1b[<65;5;5M", b"\x1b[<65;5;18M"]
+                 b"\x1b[<65;5;5M", b"\x1b[<65;5;18M", b"\x1b[1;3A", b"\x1b[1;3B", b"\x1f", b"\x1bn", b"\x1bp",
+                 b"\x1b[20~", b"\x1b[15~"]
         for _ in range(40):
             e.raw(b"".join(rnd.choice(moves if rnd.random() < .5 else edits) for _ in range(40)))
             e.wait("F1=Help", "Line:")
@@ -851,7 +1066,19 @@ def test_random_keys():
             e.kill(signal.SIGWINCH)  # everything is drawn again
             b = e.colors()
             assert a == b, a + b
-        for _ in range(12):
+        # taking back every change in the list gives the text of the file
+        e.raw(b"\x1b[20~")
+        if " REC " in e.screen():
+            e.raw(b"\x1b[20~")
+        e.keys("M-c")
+        for _ in range(400):
+            s = e.wait("Enter=Go there", "The text is the same")
+            if "The text is the same" in s:
+                break
+            e.raw(b"r")
+        assert "The text is the same" in s and "rnd.py *" not in s and "[" not in s[:80], s
+        e.wait("Line:")
+        for _ in range(20):
             e.raw(b"\x1a" * 200)
         s = e.wait("Nothing to undo")
         e.keys("C-s")

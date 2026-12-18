@@ -34,7 +34,7 @@
 #include <unistd.h>
 #include <wchar.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 #define LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* ---- 1 utilities ------------------------------------------------------ */
@@ -267,6 +267,11 @@ typedef struct {
 
 typedef struct Lang Lang;
 
+/* a difference: lines a to a + an of the old text are lines b to b + bn of the new one */
+typedef struct {
+    int a, an, b, bn;
+} Hunk;
+
 typedef struct {
     char *path; /* NULL: untitled */
     char *blob;
@@ -281,6 +286,15 @@ typedef struct {
     int   step; /* indentation step when using spaces */
     const Lang *lang;
     int   hlv, hld, hlmax; /* validity of the syntax states, see hl_note() */
+    /* comparison with the file on the disk, see base_touch() */
+    int   base;       /* BASE_NONE, BASE_SAME or BASE_LINES */
+    uint64_t *bline;  /* hashes of the lines of the file */
+    int   nbline, pre, suf; /* lines that are surely the same at the start and at the end */
+    Hunk *hunk;
+    int   nhunk;
+    uint32_t hunk_changes; /* value of `changes` when the hunks were made */
+    bool  hunk_slow;
+    uint32_t play_grp; /* the last step of undo before a macro */
     Op   *op;
     int   nop, opcap, upos, saved;
     size_t opbytes;
@@ -506,9 +520,190 @@ static void shift_view(View *v, void (*f)(Pos *, Pos, Pos), Pos p, Pos e)
     v->topx = t.x;
 }
 
+/* Which lines have changed since the file was read or saved?  The hashes of its
+ * lines are stored just before the first change.  `pre` and `suf` limit the
+ * part that has to be compared, so that it is small even if the file is not. */
+enum { BASE_NONE, BASE_SAME, BASE_LINES };
+
+static uint64_t hash_line(const Line *l)
+{
+    uint64_t h = l->len + 1, v;
+    size_t n = l->len, i = 0;
+    for (; i + 8 <= n; i += 8) {
+        memcpy(&v, l->s + i, 8);
+        h = (h ^ v) * 0x9e3779b97f4a7c15u;
+        h ^= h >> 32;
+    }
+    if (i < n) {
+        v = 0;
+        memcpy(&v, l->s + i, n - i);
+        h = (h ^ v) * 0x9e3779b97f4a7c15u;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+static uint64_t *hash_lines(const Buf *b, int from, int to)
+{
+    uint64_t *h = xmalloc((size_t)imax(to - from, 1) * sizeof *h);
+    for (int i = from; i < to; i++)
+        h[i - from] = hash_line(ln(b, i));
+    return h;
+}
+
+static void base_set(Buf *b, int state)
+{
+    free(b->bline);
+    free(b->hunk);
+    b->bline = NULL;
+    b->hunk = NULL;
+    b->nhunk = 0;
+    b->hunk_slow = false;
+    b->hunk_changes = b->changes;
+    b->base = state;
+}
+
+static void base_touch(Buf *b)
+{
+    if (b->base != BASE_SAME)
+        return;
+    b->bline = hash_lines(b, 0, b->n);
+    b->nbline = b->pre = b->suf = b->n;
+    b->base = BASE_LINES;
+}
+
+static void base_changed(Buf *b, int y, int ey)
+{
+    b->pre = imin(b->pre, y);
+    b->suf = imin(b->suf, b->n - 1 - ey);
+}
+
+#define DIFF_MAX 1000 /* more differences than this are found in a simpler way */
+
+static void hunk_add(Hunk **h, int *n, Hunk x)
+{
+    if (!(*n & (*n - 1)))
+        *h = xrealloc(*h, (size_t)(*n ? *n * 2 : 1) * sizeof **h);
+    (*h)[(*n)++] = x;
+}
+
+/* The difference of two texts, by the algorithm of Eugene W. Myers. */
+static Hunk *diff(const uint64_t *a, int an, const uint64_t *b, int bn, int *count)
+{
+    Hunk *h = NULL;
+    int nh = 0, pre = 0, *v = NULL, d, x = 0;
+    while (pre < an && pre < bn && a[pre] == b[pre])
+        pre++;
+    while (an > pre && bn > pre && a[an - 1] == b[bn - 1])
+        an--, bn--;
+    a += pre, b += pre;
+    an -= pre, bn -= pre;
+    *count = 0;
+    if (!an || !bn) {
+        if (an || bn)
+            hunk_add(&h, &nh, (Hunk){pre, an, pre, bn});
+        *count = nh;
+        return h;
+    }
+    /* step d of diagonal k is at v[d * d + d + k] */
+    for (d = 0; d <= DIFF_MAX; d++) {
+        if (!(d & (d - 1)) || !d)
+            v = xrealloc(v, (size_t)(d ? 2 * d : 1) * (size_t)(d ? 2 * d : 1) * sizeof *v);
+        int *now = v + d * d + d, *old = d ? v + (d - 1) * (d - 1) + d - 1 : NULL, k;
+        for (k = -d; k <= d; k += 2) {
+            x = !d ? 0 : k == -d || (k != d && old[k - 1] < old[k + 1]) ? old[k + 1] : old[k - 1] + 1;
+            while (x < an && x - k < bn && a[x] == b[x - k])
+                x++;
+            now[k] = x;
+            if (k == an - bn && x >= an)
+                break;
+        }
+        if (k <= d)
+            break;
+    }
+    if (d > DIFF_MAX) {
+        free(v);
+        if (an != bn) {
+            hunk_add(&h, &nh, (Hunk){pre, an, pre, bn});
+        } else {
+            for (int i = 0, j; i < an; i = j + 1) {
+                for (j = i; j < an && a[j] != b[j]; j++)
+                    ;
+                if (j > i)
+                    hunk_add(&h, &nh, (Hunk){pre + i, j - i, pre + i, j - i});
+            }
+        }
+        *count = nh;
+        return h;
+    }
+    x = an;
+    for (int y = bn; d > 0; d--) { /* back along the path */
+        int k = x - y, *old = v + (d - 1) * (d - 1) + d - 1;
+        bool ins = k == -d || (k != d && old[k - 1] < old[k + 1]);
+        int px = ins ? old[k + 1] : old[k - 1], py = px - (ins ? k + 1 : k - 1);
+        Hunk *l = nh ? &h[nh - 1] : NULL;
+        if (l && l->a == pre + px + !ins && l->b == pre + py + ins)
+            *l = (Hunk){pre + px, l->an + !ins, pre + py, l->bn + ins};
+        else
+            hunk_add(&h, &nh, (Hunk){pre + px, !ins, pre + py, ins});
+        x = px, y = py;
+    }
+    free(v);
+    for (int i = 0; i < nh / 2; i++) {
+        Hunk t = h[i];
+        h[i] = h[nh - 1 - i];
+        h[nh - 1 - i] = t;
+    }
+    *count = nh;
+    return h;
+}
+
+static int64_t now_ms(void);
+
+/* Brings the hunks up to date.  If it takes long, it is done when there is a
+ * pause in the typing. */
+static void hunks_update(Buf *b, bool force)
+{
+    if (b->base != BASE_LINES || b->hunk_changes == b->changes || (b->hunk_slow && !force))
+        return;
+    int64_t t = now_ms();
+    int pre = b->pre;
+    uint64_t *h = hash_lines(b, pre, b->n - b->suf);
+    free(b->hunk);
+    b->hunk = diff(b->bline + pre, b->nbline - b->suf - pre, h, b->n - b->suf - pre, &b->nhunk);
+    free(h);
+    for (int i = 0; i < b->nhunk; i++) {
+        b->hunk[i].a += pre;
+        b->hunk[i].b += pre;
+    }
+    b->hunk_changes = b->changes;
+    b->hunk_slow = now_ms() - t > 10;
+}
+
+/* '+' added, '~' changed, '-' lines were deleted before this one, 0 the same */
+static int line_mark(const Buf *b, int y)
+{
+    int lo = 0, hi = b->nhunk;
+    while (lo < hi) {
+        int m = (lo + hi) / 2;
+        if (b->hunk[m].b <= y)
+            lo = m + 1;
+        else
+            hi = m;
+    }
+    const Hunk *h = lo ? &b->hunk[lo - 1] : NULL;
+    if (h && y < h->b + h->bn)
+        return y < h->b + h->an ? '~' : '+';
+    if (h && !h->bn && y == h->b)
+        return '-';
+    return y == b->n - 1 && lo < b->nhunk ? '-' : 0; /* the end of the file was deleted */
+}
+
 static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
 {
+    base_touch(b);
     Pos e = insert_lines(b, p, s, n);
+    base_changed(b, p.y, e.y);
     hl_note(b, p.y, e.y, true);
     b->changes++;
     if (split && other_buf == b)
@@ -518,7 +713,9 @@ static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
 
 static void raw_delete(Buf *b, Pos p, Pos e)
 {
+    base_touch(b);
     delete_lines(b, p, e);
+    base_changed(b, p.y, p.y);
     hl_note(b, p.y, e.y, false);
     b->changes++;
     if (split && other_buf == b)
@@ -720,6 +917,7 @@ static void buf_free(Buf *b)
             free(ln(b, i)->s);
     for (int i = 0; i < b->nop; i++)
         free(b->op[i].s);
+    base_set(b, BASE_NONE);
     free(b->op);
     free(b->a);
     free(b->blob);
@@ -731,11 +929,13 @@ static void buf_free(Buf *b)
 /* ---- 5 colours -------------------------------------------------------- */
 
 enum {
-    A_TEXT, A_SEL, A_BORDER, A_TITLE, A_BAR, A_THUMB, A_NUM, A_CTRL, A_MATCH, A_BRACKET,
+    A_TEXT, A_SEL, A_BORDER, A_TITLE, A_BAR, A_THUMB, A_NUM, A_CTRL, A_MATCH, A_BRACKET, A_ADD, A_CHG, A_DEL,
     H_COMMENT, H_STRING, H_NUMBER, H_KEYWORD, H_KEY, H_PRE,
     A_MENU, A_MHOT, A_MSEL, A_MSELHOT, A_MOFF,
     A_DLG, A_DLGHOT, A_FIELD, A_FSEL, A_BTN, A_BTNF, A_LIST, A_LDIR, A_LSEL,
-    A_STATUS, A_SHADOW, A_ERR, A_COUNT
+    A_STATUS, A_SHADOW, A_ERR,
+    A_MADD, A_MCHG, A_MDEL, /* marks at the edge: A_ADD, A_CHG and A_DEL the other way round */
+    A_COUNT
 };
 
 enum { CM_NONE, CM_16, CM_256, CM_TRUE };
@@ -744,7 +944,9 @@ enum {
     BLACK, BLUE, GREEN, CYAN, RED, MAGENTA, BROWN, LGRAY,
     DGRAY, LBLUE, LGREEN, LCYAN, LRED, LMAGENTA, YELLOW, WHITE,
     INK, PANEL, MIST, SMOKE, SKY, LEAF, SAND, ROSE, LILAC, SLATE, /* dark theme */
-    PAPER, SILVER, TEXT, NAVY, FOREST, RUST, PLUM, STONE, PALE    /* light theme */
+    PAPER, SILVER, TEXT, NAVY, FOREST, RUST, PLUM, STONE, PALE,   /* light theme */
+    GBACK, GPANEL, GDIM, GTEXT, GSOFT, GHIGH, /* green monitor */
+    OBACK, OPANEL, ODIM, OTEXT, OSOFT, OHIGH  /* amber monitor */
 };
 
 static const struct {
@@ -763,11 +965,15 @@ static const struct {
     [PAPER] = {0xf8f8f8, 255, 7},  [SILVER] = {0xd0d0d0, 252, 6}, [TEXT] = {0x262626, 235, 0},
     [NAVY] = {0x0000af, 19, 4},    [FOREST] = {0x005f00, 22, 2},  [RUST] = {0xaf5f00, 130, 1},
     [PLUM] = {0x870087, 90, 5},    [STONE] = {0x767676, 243, 8},  [PALE] = {0xafd7ff, 153, 6},
+    [GBACK] = {0x001706, 16, 0},   [GPANEL] = {0x0c3018, 236, 0}, [GDIM] = {0x2b9a4b, 28, 2},
+    [GTEXT] = {0x33e06a, 41, 10},  [GSOFT] = {0x8ff0a4, 120, 10}, [GHIGH] = {0xd5ffd9, 194, 15},
+    [OBACK] = {0x190d00, 16, 0},   [OPANEL] = {0x3c2a0a, 236, 0}, [ODIM] = {0xb5751a, 136, 3},
+    [OTEXT] = {0xffb000, 214, 11}, [OSOFT] = {0xffd060, 221, 11}, [OHIGH] = {0xfff0c8, 230, 15},
 };
 
-static const char *const THEME_NAME[] = {"blue", "dark", "light"};
+static const char *const THEME_NAME[] = {"blue", "dark", "light", "green", "amber"};
 
-static const uint8_t THEME[3][A_COUNT][2] = {
+static const uint8_t THEME[LEN(THEME_NAME)][A_COUNT][2] = {
     { /* blue: MS-DOS Edit */
         [A_TEXT] = {LGRAY, BLUE},      [A_SEL] = {BLUE, LGRAY},       [A_BORDER] = {LGRAY, BLUE},
         [A_TITLE] = {BLUE, LGRAY},     [A_BAR] = {BLUE, LGRAY},       [A_THUMB] = {BLACK, LGRAY},
@@ -780,6 +986,7 @@ static const uint8_t THEME[3][A_COUNT][2] = {
         [A_BTNF] = {WHITE, BLACK},     [A_LIST] = {BLACK, LGRAY},     [A_LDIR] = {BLUE, LGRAY},
         [A_LSEL] = {BLACK, CYAN},      [A_STATUS] = {BLACK, CYAN},    [A_SHADOW] = {DGRAY, BLACK},
         [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, YELLOW},   [A_BRACKET] = {BLACK, LGREEN},
+        [A_ADD] = {LGREEN, BLUE},      [A_CHG] = {YELLOW, BLUE},      [A_DEL] = {LRED, BLUE},
     },
     { /* dark */
         [A_TEXT] = {MIST, INK},        [A_SEL] = {WHITE, SLATE},      [A_BORDER] = {SMOKE, INK},
@@ -793,6 +1000,7 @@ static const uint8_t THEME[3][A_COUNT][2] = {
         [A_BTNF] = {WHITE, SLATE},     [A_LIST] = {MIST, PANEL},      [A_LDIR] = {SKY, PANEL},
         [A_LSEL] = {WHITE, SLATE},     [A_STATUS] = {MIST, PANEL},    [A_SHADOW] = {DGRAY, BLACK},
         [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, SAND},     [A_BRACKET] = {BLACK, LEAF},
+        [A_ADD] = {LEAF, INK},         [A_CHG] = {SAND, INK},         [A_DEL] = {ROSE, INK},
     },
     { /* light */
         [A_TEXT] = {TEXT, PAPER},      [A_SEL] = {BLACK, PALE},       [A_BORDER] = {STONE, PAPER},
@@ -806,14 +1014,43 @@ static const uint8_t THEME[3][A_COUNT][2] = {
         [A_BTNF] = {WHITE, NAVY},      [A_LIST] = {BLACK, SILVER},    [A_LDIR] = {NAVY, SILVER},
         [A_LSEL] = {WHITE, NAVY},      [A_STATUS] = {BLACK, SILVER},  [A_SHADOW] = {DGRAY, BLACK},
         [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, YELLOW},   [A_BRACKET] = {BLACK, LGREEN},
+        [A_ADD] = {FOREST, PAPER},     [A_CHG] = {RUST, PAPER},       [A_DEL] = {RED, PAPER},
+    },
+    { /* green monitor */
+        [A_TEXT] = {GTEXT, GBACK},     [A_SEL] = {GBACK, GTEXT},      [A_BORDER] = {GDIM, GBACK},
+        [A_TITLE] = {GHIGH, GPANEL},   [A_BAR] = {GDIM, GBACK},       [A_THUMB] = {GTEXT, GBACK},
+        [A_NUM] = {GDIM, GBACK},       [A_CTRL] = {GHIGH, GBACK},     [H_COMMENT] = {GDIM, GBACK},
+        [H_STRING] = {GSOFT, GBACK},   [H_NUMBER] = {GSOFT, GBACK},   [H_KEYWORD] = {GHIGH, GBACK},
+        [H_KEY] = {GHIGH, GBACK},      [H_PRE] = {GSOFT, GBACK},      [A_MENU] = {GTEXT, GPANEL},
+        [A_MHOT] = {GHIGH, GPANEL},    [A_MSEL] = {GBACK, GTEXT},     [A_MSELHOT] = {GBACK, GHIGH},
+        [A_MOFF] = {GDIM, GPANEL},     [A_DLG] = {GTEXT, GPANEL},     [A_DLGHOT] = {GHIGH, GPANEL},
+        [A_FIELD] = {GHIGH, GBACK},    [A_FSEL] = {GBACK, GTEXT},     [A_BTN] = {GTEXT, GPANEL},
+        [A_BTNF] = {GBACK, GTEXT},     [A_LIST] = {GTEXT, GPANEL},    [A_LDIR] = {GHIGH, GPANEL},
+        [A_LSEL] = {GBACK, GTEXT},     [A_STATUS] = {GTEXT, GPANEL},  [A_SHADOW] = {GDIM, BLACK},
+        [A_ERR] = {WHITE, RED},        [A_MATCH] = {GBACK, GSOFT},    [A_BRACKET] = {GBACK, GHIGH},
+        [A_ADD] = {GHIGH, GBACK},      [A_CHG] = {GSOFT, GBACK},      [A_DEL] = {GDIM, GBACK},
+    },
+    { /* amber monitor */
+        [A_TEXT] = {OTEXT, OBACK},     [A_SEL] = {OBACK, OTEXT},      [A_BORDER] = {ODIM, OBACK},
+        [A_TITLE] = {OHIGH, OPANEL},   [A_BAR] = {ODIM, OBACK},       [A_THUMB] = {OTEXT, OBACK},
+        [A_NUM] = {ODIM, OBACK},       [A_CTRL] = {OHIGH, OBACK},     [H_COMMENT] = {ODIM, OBACK},
+        [H_STRING] = {OSOFT, OBACK},   [H_NUMBER] = {OSOFT, OBACK},   [H_KEYWORD] = {OHIGH, OBACK},
+        [H_KEY] = {OHIGH, OBACK},      [H_PRE] = {OSOFT, OBACK},      [A_MENU] = {OTEXT, OPANEL},
+        [A_MHOT] = {OHIGH, OPANEL},    [A_MSEL] = {OBACK, OTEXT},     [A_MSELHOT] = {OBACK, OHIGH},
+        [A_MOFF] = {ODIM, OPANEL},     [A_DLG] = {OTEXT, OPANEL},     [A_DLGHOT] = {OHIGH, OPANEL},
+        [A_FIELD] = {OHIGH, OBACK},    [A_FSEL] = {OBACK, OTEXT},     [A_BTN] = {OTEXT, OPANEL},
+        [A_BTNF] = {OBACK, OTEXT},     [A_LIST] = {OTEXT, OPANEL},    [A_LDIR] = {OHIGH, OPANEL},
+        [A_LSEL] = {OBACK, OTEXT},     [A_STATUS] = {OTEXT, OPANEL},  [A_SHADOW] = {ODIM, BLACK},
+        [A_ERR] = {WHITE, RED},        [A_MATCH] = {OBACK, OSOFT},    [A_BRACKET] = {OBACK, OHIGH},
+        [A_ADD] = {OHIGH, OBACK},      [A_CHG] = {OSOFT, OBACK},      [A_DEL] = {ODIM, OBACK},
     },
 };
 
 static struct {
     int  theme, tab;
-    bool numbers, syntax, spaces, indent, wrap, history;
+    bool numbers, syntax, spaces, indent, wrap, marks, history;
     int  backup; /* seconds, 0: off */
-} cfg = {1, 8, false, true, false, true, false, true, 30};
+} cfg = {1, 8, false, true, false, true, false, true, true, 30};
 
 static int  color_mode = CM_256;
 static bool ascii_only, use_mouse = true;
@@ -822,7 +1059,9 @@ static char sgr[A_COUNT][48];
 static void colors_init(void)
 {
     for (int i = 0; i < A_COUNT; i++) {
-        int f = THEME[cfg.theme][i][0], g = THEME[cfg.theme][i][1];
+        bool mark = i >= A_MADD && i <= A_MDEL;
+        const uint8_t *t = THEME[cfg.theme][mark ? A_ADD + i - A_MADD : i];
+        int f = t[mark], g = t[!mark];
         char *o = sgr[i];
         size_t z = sizeof sgr[i];
         if (color_mode == CM_TRUE) {
@@ -840,10 +1079,10 @@ static void colors_init(void)
             const char *m = "0";
             switch (i) {
             case A_SEL: case A_TITLE: case A_MENU: case A_MOFF: case A_STATUS: case A_FSEL:
-            case A_BTNF: case A_LSEL: case A_CTRL: m = "0;7"; break;
+            case A_BTNF: case A_LSEL: case A_CTRL: case A_MADD: case A_MCHG: case A_MDEL: m = "0;7"; break;
             case A_MHOT: m = "0;4;7"; break;
             case A_DLGHOT: case A_FIELD: case A_MATCH: m = "0;4"; break;
-            case A_MSEL: case H_KEYWORD: case A_LDIR: m = "0;1"; break;
+            case A_MSEL: case H_KEYWORD: case A_LDIR: case A_ADD: case A_CHG: m = "0;1"; break;
             case A_MSELHOT: case A_BRACKET: m = "0;1;4"; break;
             case A_ERR: m = "0;1;7"; break;
             default: break;
@@ -1300,6 +1539,19 @@ static int decode(const unsigned char *b, int n, bool flush, Ev *e)
             }
             return 3;
         }
+        if (b[1] == 27) { /* PuTTY and others: Alt and an arrow is Esc and the arrow */
+            if (n == 2 && !flush)
+                return 0;
+            int k = n > 2 && (b[2] == '[' || b[2] == 'O') ? decode(b + 1, n - 1, flush, e) : 1;
+            if (!k)
+                return 0;
+            if (e->key == K_UP || e->key == K_DOWN) {
+                e->mod = ALT;
+                return k + 1;
+            }
+            *e = (Ev){.key = K_ESC};
+            return 1;
+        }
         if (b[1] == 127 || b[1] == 8) {
             e->key = K_BS;
             e->mod = ALT;
@@ -1392,7 +1644,52 @@ static void read_paste(void)
     }
 }
 
-static bool input_pending(void) { return ipos < iend; }
+/* the macro: keys that were recorded */
+static struct {
+    Ev     e;
+    char  *s; /* pasted text */
+    size_t n;
+} *macro;
+static int  nmacro, macro_cap, macro_at, macro_mark; /* macro_mark: the keys before the present command */
+static bool recording, playing, macro_many, macro_fail;
+
+static void macro_cut(int n)
+{
+    while (nmacro > n)
+        free(macro[--nmacro].s);
+}
+
+static void macro_add(const Ev *e)
+{
+    if (e->key == K_MOUSE || e->key == K_RESIZE || e->key == K_TICK)
+        return;
+    if (nmacro == macro_cap) {
+        macro_cap = macro_cap * 2 + 64;
+        macro = xrealloc(macro, (size_t)macro_cap * sizeof *macro);
+    }
+    macro[nmacro].e = *e;
+    macro[nmacro].s = NULL;
+    macro[nmacro].n = 0;
+    if (e->key == K_PASTE && paste.n) {
+        macro[nmacro].s = memcpy(xmalloc(paste.n), paste.s, paste.n);
+        macro[nmacro].n = paste.n;
+    }
+    nmacro++;
+}
+
+static bool input_pending(void) { return ipos < iend || (playing && macro_at < nmacro); }
+
+/* The last key is read again by the next get_event(). */
+static void unread_key(void)
+{
+    if (playing) {
+        macro_at--;
+        return;
+    }
+    ipos--;
+    if (recording)
+        macro_cut(nmacro - 1);
+}
 
 static int64_t now_ms(void)
 {
@@ -1412,6 +1709,14 @@ static void get_event(Ev *e)
     static int64_t last_ms;
     static int lx = -1, ly = -1, clicks;
     bool flush = false;
+    if (playing && macro_at < nmacro) {
+        *e = macro[macro_at].e;
+        paste.n = 0;
+        if (macro[macro_at].n)
+            str_add(&paste, macro[macro_at].s, macro[macro_at].n);
+        macro_at++;
+        return;
+    }
     for (;;) {
         if (got_winch) {
             got_winch = 0;
@@ -1437,6 +1742,8 @@ static void get_event(Ev *e)
                 }
                 if (e->key == K_NONE || e->key == K_PASTE_END)
                     continue;
+                if (recording)
+                    macro_add(e);
                 return;
             }
             flush = input_wait(100) == 0; /* a lone Esc, or the rest is on its way */
@@ -2000,6 +2307,7 @@ static Buf *buf_load(const char *path)
         if (st.st_size)
             b->size = (off_t)n; /* a log can grow while it is read */
         b->readonly = access(path, W_OK) != 0;
+        b->base = BASE_SAME;
     }
     b->lang = lang_find(b);
     detect_indent(b);
@@ -2370,6 +2678,8 @@ static void config_load(void)
             cfg.indent = on;
         else if (!strcmp(k, "wrap"))
             cfg.wrap = on;
+        else if (!strcmp(k, "marks"))
+            cfg.marks = on;
         else if (!strcmp(k, "history"))
             cfg.history = on;
         else if (!strcmp(k, "backup"))
@@ -2385,12 +2695,12 @@ static void config_save(void)
     if (!f)
         return;
     fprintf(f, "# dcedit settings, written by the Options and View menus\n"
-               "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\nwrap = %s\n"
+               "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\nwrap = %s\nmarks = %s\n"
                "# remember recent files and the place in them\nhistory = %s\n"
                "# seconds between automatic backups of unsaved text, 0 = off\nbackup = %d\n",
             THEME_NAME[cfg.theme], cfg.tab, cfg.numbers ? "on" : "off", cfg.syntax ? "on" : "off",
             cfg.spaces ? "on" : "off", cfg.indent ? "on" : "off", cfg.wrap ? "on" : "off",
-            cfg.history ? "on" : "off", cfg.backup);
+            cfg.marks ? "on" : "off", cfg.history ? "on" : "off", cfg.backup);
     fclose(f);
 }
 
@@ -2542,7 +2852,9 @@ static int buf_reload(Buf *b)
         return -1;
     }
     bool tail = b->tail;
+    base_set(b, BASE_NONE);
     int changed = buf_adopt(b, n);
+    base_set(b, BASE_SAME);
     b->crlf = n->crlf;
     b->latin1 = n->latin1;
     b->readonly = n->readonly;
@@ -2593,6 +2905,7 @@ static bool tail_check(Buf *b)
         }
         b->size += (off_t)n;
         b->mtime = st.st_mtim;
+        base_set(b, BASE_NONE);
         if (b->latin1) {
             char *t = xmalloc(2 * n);
             for (size_t i = 0; i < n; i++)
@@ -2615,6 +2928,7 @@ static bool tail_check(Buf *b)
         to_end(&p, b);
         raw_insert(b, p, s, n);
         free(s);
+        base_set(b, BASE_SAME);
     }
     if (end) {
         to_end(&b->c, b);
@@ -2667,11 +2981,20 @@ static bool disk_check(Buf *b)
 
 static bool visible(const Buf *b) { return b == cur() || (split && other_buf == b); }
 
+static bool hunks_late(const Buf *b)
+{
+    return cfg.marks && b->base == BASE_LINES && b->hunk_changes != b->changes && visible(b);
+}
+
 static bool watch_files(void)
 {
     bool any = false;
     for (int i = 0; i < nbuf; i++) {
         Buf *b = bufs[i];
+        if (hunks_late(b)) {
+            hunks_update(b, true);
+            any = true;
+        }
         if (!b->path || !b->exists)
             continue;
         if (b->tail)
@@ -2694,6 +3017,8 @@ static int idle_wait(void)
             t = t < 0 || d < t ? d : t;
         }
         int w = !in_editor || !b->path || !b->exists ? -1 : b->tail ? 300 : visible(b) ? 1000 : -1;
+        if (in_editor && hunks_late(b))
+            w = 300;
         if (w >= 0 && (t < 0 || w < t))
             t = w;
     }
@@ -2913,6 +3238,7 @@ static void sel_range(const Buf *b, Pos *s, Pos *e)
     *e = fwd ? b->c : b->an;
 }
 
+static void handle(const Ev *e);
 static const char *title_of(const Buf *b) { return b->path ? b->path : "Untitled"; }
 
 static void scroll_to_cursor(Buf *b)
@@ -3085,7 +3411,7 @@ static void draw_status(const Buf *b, const char *hint)
     char r[128];
     const Line *l = ln(b, b->c.y);
     snprintf(r, sizeof r, "%s%s%s  %s  Line:%d  Col:%d ", b->latin1 ? "Latin-1  " : "", b->crlf ? "CRLF  " : "",
-             b->mark ? "MARK" : b->tail ? "FOLLOW" : "", overwrite ? "OVR" : "INS", b->c.y + 1, x_to_col(l, b->c.x) + 1);
+             recording ? "REC" : b->mark ? "MARK" : b->tail ? "FOLLOW" : "", overwrite ? "OVR" : "INS", b->c.y + 1, x_to_col(l, b->c.x) + 1);
     int rw = (int)strlen(r), max = W - rw - 3;
     if (max < 24) {
         snprintf(r, sizeof r, "%d:%d ", b->c.y + 1, x_to_col(l, b->c.x) + 1);
@@ -3097,7 +3423,7 @@ static void draw_status(const Buf *b, const char *hint)
     put_str(W - rw, H - 1, r, at, rw);
 }
 
-static const char *const MENU_TITLE[] = {"&File", "&Edit", "&Search", "&View", "&Options", "&Help"};
+static const char *const MENU_TITLE[] = {"&File", "&Edit", "&Search", "&View", "&Tools", "&Options", "&Help"};
 
 static int menu_x(int m)
 {
@@ -3159,6 +3485,8 @@ static void draw_window(Buf *b, bool act)
         put_str(W - 2 - (int)strlen(t), y0 - 1, t, A_BORDER, 12);
     }
 
+    if (cfg.marks)
+        hunks_update(b, false);
     have_bracket = act && bracket_at_cursor(b, 2000, &bracket[0], &bracket[1]);
     Pos r = {b->top, b->topx}, c = cursor_row(b);
     int cy = -1;
@@ -3168,7 +3496,9 @@ static void draw_window(Buf *b, bool act)
         if (!more)
             continue;
         const Line *l = ln(b, r.y);
-        int e = row_end(b, l, r.x);
+        int e = row_end(b, l, r.x), m = cfg.marks && b->nhunk ? line_mark(b, r.y) : 0;
+        if (m && (m != '-' || !r.x))
+            put(0, y0 + k, (uint32_t)m, m == '+' ? A_MADD : m == '-' ? A_MDEL : A_MCHG);
         if (g && !r.x) {
             snprintf(t, sizeof t, "%*d", (g - 1) & 15, r.y + 1);
             put_str(1, y0 + k, t, A_NUM, g);
@@ -4129,10 +4459,11 @@ static void add_replacement(Str *o, const char *s, const regmatch_t *sub)
 
 enum {
     C_NONE, C_NEW, C_OPEN, C_SAVE, C_SAVEAS, C_CLOSE, C_EXIT,
-    C_UNDO, C_REDO, C_CUT, C_COPY, C_PASTE, C_DELETE, C_SELALL, C_MARK, C_DELLINE, C_DUPLINE,
+    C_UNDO, C_REDO, C_CUT, C_COPY, C_PASTE, C_DELETE, C_SELALL, C_MARK, C_DELLINE, C_DUPLINE, C_LINEUP, C_LINEDOWN, C_COMMENT,
     C_FIND, C_NEXT, C_PREV, C_REPLACE, C_GOTO, C_BRACKET,
-    C_RELOAD, C_NUMBERS, C_SYNTAX, C_WRAP, C_SPLIT, C_OTHER, C_TAIL, C_NEXTFILE, C_FILE,
-    C_RECENT = C_FILE + MAXBUF, C_BLUE = C_RECENT + HISTORY, C_DARK, C_LIGHT, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
+    C_RELOAD, C_NUMBERS, C_SYNTAX, C_WRAP, C_SPLIT, C_OTHER, C_TAIL, C_NEXTFILE,
+    C_MARKS, C_RECORD, C_PLAY, C_PLAYN, C_CHANGES, C_NEXTCHG, C_PREVCHG, C_FILE,
+    C_RECENT = C_FILE + MAXBUF, C_BLUE = C_RECENT + HISTORY, C_DARK, C_LIGHT, C_GREEN, C_AMBER, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
 };
 
 static bool quitting;
@@ -4429,6 +4760,153 @@ static void duplicate_line(Buf *b)
     edited(b);
 }
 
+/* the lines of the selection, or the line of the cursor */
+static void sel_lines(const Buf *b, int *first, int *last)
+{
+    Pos s = b->c, e = b->c;
+    if (has_sel(b))
+        sel_range(b, &s, &e);
+    *first = s.y;
+    *last = e.y > s.y && !e.x ? e.y - 1 : e.y;
+}
+
+static void move_lines(Buf *b, int d)
+{
+    int s, e;
+    sel_lines(b, &s, &e);
+    bool tail = !ln(b, b->n - 1)->len; /* the empty line after the last line break stays last */
+    if (d < 0 ? !s || (s == b->n - 1 && tail) : e + 1 >= b->n - tail)
+        return;
+    /* the line next to them moves to their other side */
+    const Line *l = ln(b, d < 0 ? s - 1 : e + 1);
+    size_t n = l->len;
+    char *t = xmalloc(n + 2);
+    t[0] = t[n + 1] = '\n';
+    if (n)
+        memcpy(t + 1, l->s, n);
+    group_begin(b);
+    if (d < 0) {
+        ed_insert(b, (Pos){e, (int)ln(b, e)->len}, t, n + 1, JOIN_NONE);
+        ed_delete(b, (Pos){s - 1, 0}, (Pos){s, 0}, JOIN_NONE);
+    } else {
+        ed_delete(b, (Pos){e, (int)ln(b, e)->len}, (Pos){e + 1, (int)n}, JOIN_NONE);
+        ed_insert(b, (Pos){s, 0}, t + 1, n + 1, JOIN_NONE);
+    }
+    group_end(b);
+    free(t);
+    Pos *p[] = {&b->c, &b->an};
+    for (int i = 0; i < 2; i++) {
+        p[i]->y += d;
+        if (p[i]->y >= b->n)
+            to_end(p[i], b);
+    }
+    b->follow = true;
+    show_matches = false;
+}
+
+static void comment_insert(Buf *b, Pos p, const char *s)
+{
+    bool here = !has_sel(b) && !pos_cmp(b->c, p); /* the cursor stays at the same letter */
+    Pos e = ed_insert(b, p, s, strlen(s), JOIN_NONE);
+    if (here)
+        b->c = e;
+    else
+        shift_insert(&b->c, p, e);
+    shift_insert(&b->an, p, e);
+}
+
+static void comment_delete(Buf *b, int y, int x, int n)
+{
+    Pos p = {y, x}, e = {y, x + n};
+    ed_delete(b, p, e, JOIN_NONE);
+    shift_delete(&b->c, p, e);
+    shift_delete(&b->an, p, e);
+}
+
+/* Makes the selected lines comments, or removes the comment marks if all of
+ * them have one.  Empty lines are left alone. */
+static void toggle_comment(Buf *b)
+{
+    const Lang *L = b->lang;
+    const char *lc = L ? L->lc : "#", *lc2 = L ? L->lc2 : NULL, *bo = L ? L->bo : NULL, *bc = L ? L->bc : NULL;
+    if (!lc && !bo) {
+        say(false, "This type of file has no comments.");
+        return;
+    }
+    int first, last, ref = -1, width = 0, plain = 0, marked = 0;
+    sel_lines(b, &first, &last);
+    for (int y = first; y <= last; y++) {
+        const Line *l = ln(b, y);
+        int n = (int)l->len, k = 0;
+        while (k < n && (l->s[k] == ' ' || l->s[k] == '\t'))
+            k++;
+        if (k == n)
+            continue;
+        if (ref < 0) { /* the marks go to the column of the least indented line */
+            ref = y;
+            width = k;
+        } else {
+            int i = 0;
+            while (i < k && i < width && l->s[i] == ln(b, ref)->s[i])
+                i++;
+            width = i;
+        }
+        bool is = lc ? starts(l->s, n, k, lc) || (lc2 && starts(l->s, n, k, lc2)) : starts(l->s, n, k, bo);
+        if (!lc) { /* only comments with an end: they must cover the whole line and nothing else */
+            int e = n, q = (int)strlen(bc), from = is ? k + (int)strlen(bo) : 0;
+            while (e > k && (l->s[e - 1] == ' ' || l->s[e - 1] == '\t'))
+                e--;
+            is = is && e - q >= from && !memcmp(l->s + e - q, bc, (size_t)q) && find_str(l->s, e - q, from, bc) < 0;
+            if (!is && (find_str(l->s, n, 0, bo) >= 0 || find_str(l->s, n, 0, bc) >= 0)) {
+                say(true, "Line %d already has a comment inside it.", y + 1);
+                return;
+            }
+        }
+        marked += is;
+        plain += !is;
+    }
+    if (!plain && !marked) {
+        say(false, "There is no text to comment out.");
+        return;
+    }
+    group_begin(b);
+    for (int y = first; y <= last; y++) {
+        const Line *l = ln(b, y);
+        int n = (int)l->len, k = 0;
+        while (k < n && (l->s[k] == ' ' || l->s[k] == '\t'))
+            k++;
+        if (k == n)
+            continue;
+        char t[16];
+        if (plain) {
+            if (!lc) {
+                snprintf(t, sizeof t, " %s", bc);
+                ed_insert(b, (Pos){y, n}, t, strlen(t), JOIN_NONE);
+            }
+            snprintf(t, sizeof t, "%s ", lc ? lc : bo);
+            comment_insert(b, (Pos){y, width}, t);
+            continue;
+        }
+        if (!lc) {
+            while (l->s[n - 1] == ' ' || l->s[n - 1] == '\t')
+                n--;
+            int q = (int)strlen(bc);
+            n -= q;
+            if (n - 1 > k + (int)strlen(bo) && l->s[n - 1] == ' ')
+                n--, q++;
+            comment_delete(b, y, n, q);
+            l = ln(b, y);
+        }
+        int w = (int)strlen(!lc ? bo : starts(l->s, n, k, lc) ? lc : lc2);
+        w += k + w < (int)l->len && l->s[k + w] == ' ';
+        comment_delete(b, y, k, w);
+    }
+    group_end(b);
+    b->want = -1;
+    b->follow = true;
+    show_matches = false;
+}
+
 static void select_match(Buf *b, Pos p, int len)
 {
     b->an = p;
@@ -4440,6 +4918,7 @@ static void select_match(Buf *b, Pos p, int len)
 
 static void not_found(void)
 {
+    macro_fail = true;
     if (opt_regex && !rx_ok[0])
         say(true, "The regular expression is not valid: %s", rx_error);
     else
@@ -4462,6 +4941,8 @@ static void find_again(bool backward)
         return;
     }
     select_match(b, s, len);
+    if (wrapped && macro_many) /* a repeated macro goes through the file once */
+        macro_fail = true;
     const char *w = !wrapped ? "" : backward ? "Continued from the end of the file" : "Continued from the start of the file";
     if (count_matches(b, s, &idx, &total))
         say(false, "Match %d of %d%s%s", idx, total, *w ? ". " : "", w);
@@ -4860,6 +5341,7 @@ static bool save_buf(Buf *b, bool as)
     b->meta_dirty = false;
     b->saved = b->upos;
     b->joinkind = JOIN_NONE;
+    base_set(b, BASE_SAME);
     backup_remove(b);
     say(false, "Saved %.150s (%d lines)", base_name(p), b->n - (b->n > 1 && !ln(b, b->n - 1)->len));
     return true;
@@ -5071,6 +5553,366 @@ static void cmd_tail(void)
     say(false, "New lines are shown until you edit the file.");
 }
 
+static void next_change(bool backward)
+{
+    Buf *b = cur();
+    hunks_update(b, true);
+    if (!b->nhunk) {
+        say(false, b->base == BASE_NONE ? "This text has not been saved to a file yet." : "Nothing has changed since the last save.");
+        return;
+    }
+    int n = b->nhunk, i = 0;
+    while (i < n && imin(b->hunk[i].b, b->n - 1) <= b->c.y)
+        i++;
+    if (backward) {
+        while (i > 0 && imin(b->hunk[i - 1].b, b->n - 1) >= b->c.y)
+            i--;
+        i += n - 1;
+    }
+    i %= n;
+    set_pos(b, b->hunk[i].b, 0);
+    clear_sel(b);
+    moved_cursor(b);
+    say(false, "Change %d of %d", i + 1, n);
+}
+
+/* Puts the old text of one difference back. */
+static void restore_hunk(Buf *b, const Buf *o, Hunk h)
+{
+    Pos s = {h.b, 0}, e;
+    Str t = {0};
+    bool next = h.b + h.bn < b->n, prev = !next && h.b > 0;
+    if (next)
+        e = (Pos){h.b + h.bn, 0};
+    else
+        to_end(&e, b);
+    if (prev)
+        s = (Pos){h.b - 1, (int)ln(b, h.b - 1)->len};
+    for (int i = 0; i < h.an; i++) {
+        const Line *l = ln(o, h.a + i);
+        if (prev || (!next && i))
+            str_add(&t, "\n", 1);
+        str_add(&t, l->s, l->len);
+        if (next)
+            str_add(&t, "\n", 1);
+    }
+    set_pos(b, h.b, 0);
+    group_begin(b);
+    ed_delete(b, s, e, JOIN_NONE);
+    ed_insert(b, s, t.s, t.n, JOIN_NONE);
+    group_end(b);
+    free(t.s);
+    set_pos(b, h.b, 0);
+    edited(b);
+}
+
+typedef struct {
+    int kind; /* '@' title, ' ' the same, '-' old, '+' new */
+    int y, h; /* line, hunk */
+} DRow;
+
+static void row_add(DRow **r, int *n, int kind, int y, int h)
+{
+    if (!(*n & (*n - 1)))
+        *r = xrealloc(*r, (size_t)(*n ? *n * 2 : 1) * sizeof **r);
+    (*r)[(*n)++] = (DRow){kind, y, h};
+}
+
+static DRow *diff_rows(const Buf *b, const Hunk *h, int nh, int *count)
+{
+    DRow *r = NULL;
+    int n = 0, seen = 0;
+    for (int i = 0; i < nh; i++) {
+        int end = h[i].b + h[i].bn, stop = i + 1 < nh ? h[i + 1].b : b->n;
+        row_add(&r, &n, '@', 0, i);
+        for (int y = imax(seen, h[i].b - 2); y < h[i].b; y++)
+            row_add(&r, &n, ' ', y, i);
+        for (int y = h[i].a; y < h[i].a + h[i].an; y++)
+            row_add(&r, &n, '-', y, i);
+        for (int y = h[i].b; y < end; y++)
+            row_add(&r, &n, '+', y, i);
+        for (seen = end; seen < imin(end + 2, stop); seen++)
+            row_add(&r, &n, ' ', seen, i);
+    }
+    *count = n;
+    return r;
+}
+
+static void hunk_title(char *o, size_t cap, Hunk h)
+{
+    const char *what = !h.an ? "added" : !h.bn ? "deleted" : "changed";
+    if (!h.bn)
+        snprintf(o, cap, "%d line%s deleted at line %d", h.an, h.an == 1 ? "" : "s", h.b + 1);
+    else if (h.bn == 1)
+        snprintf(o, cap, "Line %d %s", h.b + 1, what);
+    else
+        snprintf(o, cap, "Lines %d-%d %s", h.b + 1, h.b + h.bn, what);
+}
+
+static void put_line(int x, int y, int w, int left, const Line *l, int at)
+{
+    for (int i = 0, v = 0; i < (int)l->len && v < left + w;) {
+        uint32_t c;
+        i += dec(l->s + i, (int)l->len - i, &c);
+        int v2 = advance(c, v);
+        if (v2 > v && (c == '\t' || v < left || v2 > left + w)) {
+            for (int k = imax(v, left); k < imin(v2, left + w); k++)
+                put(x + k - left, y, ' ', at);
+        } else if (v2 > v) {
+            put_char(x + v - left, y, c, at, at);
+        }
+        v = v2;
+    }
+}
+
+/* Shows how the text differs from the file on the disk. */
+static void cmd_changes(void)
+{
+    Buf *b = cur(), *o = b->path ? buf_load(b->path) : NULL;
+    if (!b->path || (o && !o->exists)) {
+        say(false, b->path ? "The file is not on the disk." : "This text has not been saved to a file yet.");
+        buf_free(o);
+        return;
+    }
+    if (!o) {
+        oops("Cannot read the file", b->path);
+        return;
+    }
+    uint64_t *old = hash_lines(o, 0, o->n);
+    Hunk *h = NULL;
+    DRow *r = NULL;
+    int nh = 0, nr = 0, sel = -1, top = 0, left = 0;
+    bool fresh = true;
+    for (;;) {
+        if (fresh) { /* compare */
+            uint64_t *now = hash_lines(b, 0, b->n);
+            free(h);
+            free(r);
+            h = diff(old, o->n, now, b->n, &nh);
+            r = diff_rows(b, h, nh, &nr);
+            free(now);
+            if (!nh) {
+                struct stat st;
+                if (stat(b->path, &st) == 0 && !disk_differs(b, &st) && b->latin1 == o->latin1 && b->crlf == o->crlf) {
+                    b->saved = b->upos; /* there is nothing to save */
+                    b->meta_dirty = false;
+                }
+                say(false, b->crlf != o->crlf ? "Only the line endings have changed." : "The text is the same as on the disk.");
+                break;
+            }
+            if (sel < 0) /* start from the change nearest to the cursor */
+                for (int i = sel = 0; i < nr; i++)
+                    if (r[i].kind == '@' && h[r[i].h].b <= b->c.y)
+                        sel = top = i;
+            fresh = false;
+        }
+        int rows = imax(H - 4, 1), w = imax(W - 2, 1);
+        sel = clamp(sel, 0, nr - 1);
+        top = clamp(top, sel - rows + 1, sel);
+        top = clamp(top, 0, nr - rows);
+        if (!input_pending()) {
+            char t[PATH_MAX + 100];
+            int add = 0, del = 0;
+            for (int i = 0; i < nh; i++)
+                add += h[i].bn, del += h[i].an;
+            snprintf(t, sizeof t, "Changes in %s: +%d -%d", base_name(b->path), add, del);
+            draw_all(-1, "Enter=Go there  R=Restore the old text  Tab=Next change  Esc=Close");
+            draw_box(0, 1, W, H - 2, A_BORDER, NULL);
+            int tw = imin(str_width(t), W - 8);
+            if (tw > 0) {
+                put((W - tw) / 2 - 1, 1, ' ', A_TITLE);
+                put((W - tw) / 2 + tw, 1, ' ', A_TITLE);
+                put_path((W - tw) / 2, 1, t, A_TITLE, tw);
+            }
+            for (int i = 0; i < rows; i++) {
+                int y = 2 + i;
+                if (top + i >= nr) {
+                    fill(1, y, w, 1, ' ', A_TEXT);
+                    continue;
+                }
+                const DRow *d = &r[top + i];
+                int at = d->kind == '+' ? A_ADD : d->kind == '-' ? A_DEL : d->kind == '@' ? A_TITLE : A_TEXT;
+                if (top + i == sel)
+                    at = A_SEL;
+                fill(1, y, w, 1, ' ', at);
+                if (d->kind == '@') {
+                    hunk_title(t, sizeof t, h[d->h]);
+                    put_str(2, y, t, at, w - 1);
+                    continue;
+                }
+                if (d->kind != '-') {
+                    snprintf(t, sizeof t, "%6d", d->y + 1);
+                    put_str(1, y, t, top + i == sel ? A_SEL : A_NUM, w);
+                }
+                put(8, y, (uint32_t)d->kind, at);
+                if (w > 10)
+                    put_line(10, y, w - 9, left, ln(d->kind == '-' ? o : b, d->y), at);
+            }
+            curx = -1;
+            screen_flush();
+        }
+        Ev e;
+        get_event(&e);
+        bool go = e.key == K_ENTER, next = e.key == 9 || e.key == 'n', prev = e.key == K_BTAB || e.key == 'p';
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q') || e.key == 'q')
+            break;
+        if (e.key == K_MOUSE) {
+            if (e.m == M_WHEELUP || e.m == M_WHEELDOWN)
+                sel = top = clamp(top + (e.m == M_WHEELUP ? -3 : 3), 0, nr - 1);
+            else if (e.m == M_DOWN && e.my >= 2 && e.my < 2 + rows && top + e.my - 2 < nr) {
+                sel = top + e.my - 2;
+                go = e.clicks == 2;
+            }
+        }
+        if (go) {
+            const DRow *d = &r[sel];
+            set_pos(b, d->kind == '+' || d->kind == ' ' ? d->y : h[d->h].b, 0);
+            clear_sel(b);
+            moved_cursor(b);
+            break;
+        }
+        switch (e.key) {
+        case K_UP: sel--; break;
+        case K_DOWN: sel++; break;
+        case K_PGUP: sel -= rows, top -= rows; break;
+        case K_PGDN: sel += rows, top += rows; break;
+        case K_HOME: sel = 0; break;
+        case K_END: sel = nr - 1; break;
+        case K_LEFT: left = imax(left - 8, 0); break;
+        case K_RIGHT: left += 8; break;
+        case 'r':
+        case 'R':
+            restore_hunk(b, o, h[r[sel].h]);
+            while (sel > 0 && r[sel].kind != '@')
+                sel--;
+            fresh = true;
+            break;
+        default: break;
+        }
+        if (next || prev) {
+            int i = sel;
+            while (prev && i > 0 && r[i].kind != '@') /* first the title of this one */
+                i--;
+            if (i == sel || next)
+                do
+                    i += next ? 1 : -1;
+                while (i >= 0 && i < nr && r[i].kind != '@');
+            if (i >= 0 && i < nr)
+                sel = top = i;
+        }
+    }
+    free(old);
+    free(h);
+    free(r);
+    buf_free(o);
+}
+
+static void cmd_record(void)
+{
+    if (playing)
+        return;
+    if (recording) {
+        recording = false;
+        macro_cut(macro_mark); /* without the key or the menu that ended it */
+        say(false, nmacro ? "Recorded %d keys. F5 plays them." : "No keys were recorded.", nmacro);
+    } else {
+        recording = true;
+        macro_cut(0);
+        say(false, "Recording your keys. F9 ends, then F5 plays them.");
+    }
+}
+
+/* Looks at the keyboard while a macro is being played. */
+static bool macro_stopped(void)
+{
+    static int64_t last;
+    int64_t t = now_ms();
+    if (t - last < 50)
+        return false;
+    last = t;
+    if (input_wait(0) != 1 || iend <= ipos || (ib[iend - 1] != 27 && ib[iend - 1] != 3)) /* Esc or Ctrl+C */
+        return false;
+    ipos = iend;
+    return true;
+}
+
+/* how much text there is after the cursor: lines, and bytes of the line */
+static Pos rest(const Buf *b) { return (Pos){b->n - 1 - b->c.y, (int)ln(b, b->c.y)->len - b->c.x}; }
+
+/* Plays the macro; everything it does is one step of undo.  INT_MAX times:
+ * until the end of the file or until a search finds nothing more. */
+static void cmd_play(int times)
+{
+    if (playing)
+        return;
+    if (recording) {
+        macro_cut(macro_mark);
+        say(true, "End the recording first with F9.");
+        return;
+    }
+    if (!nmacro) {
+        say(false, "There is no macro yet. F9 starts recording your keys.");
+        return;
+    }
+    int done = 0;
+    bool stopped = false, stuck = false;
+    for (int i = 0; i < nbuf; i++) {
+        bufs[i]->play_grp = bufs[i]->grp;
+        bufs[i]->joinkind = JOIN_NONE;
+    }
+    playing = true;
+    macro_fail = false;
+    macro_many = times > 1;
+    while (done < times && !macro_fail && !stopped && !stuck && !quitting) {
+        Buf *b = cur();
+        int id = b->id;
+        Pos r = rest(b);
+        uint32_t changes = b->changes;
+        for (macro_at = 0; macro_at < nmacro && !macro_fail && !stopped && !quitting;) {
+            Ev e;
+            get_event(&e);
+            handle(&e);
+            stopped = macro_stopped();
+        }
+        done += macro_at == nmacro || (cur() == b && b->changes != changes); /* the last time can end early */
+        stuck = times == INT_MAX && !macro_fail && (cur()->id != id || pos_cmp(rest(cur()), r) >= 0);
+    }
+    playing = macro_many = false;
+    for (int i = 0; i < nbuf; i++) {
+        Buf *b = bufs[i];
+        for (int k = b->upos - 1; k >= 0 && b->op[k].grp > b->play_grp; k--)
+            b->op[k].grp = b->play_grp + 1;
+        b->joinkind = JOIN_NONE;
+    }
+    if (stopped)
+        say(true, "Stopped. Ctrl+Z takes back what the macro did.");
+    else if (stuck && done == 1)
+        say(true, "Played once: the macro does not move toward the end of the file.");
+    else if (times > 1)
+        say(false, "Played %d time%s. Ctrl+Z takes it all back.", done, done == 1 ? "" : "s");
+}
+
+static void cmd_play_many(void)
+{
+    static Field f;
+    Item it[] = {
+        {I_FIELD, 3, 2, 34, "How many &times: ", &f, NULL, 0},
+        {I_BUTTON, 5, 4, 0, "&Play", NULL, NULL, 1},
+        {I_BUTTON, 15, 4, 0, "To the &End", NULL, NULL, 2},
+        {I_BUTTON, 31, 4, 0, "&Cancel", NULL, NULL, -1},
+    };
+    if (playing || recording || !nmacro) {
+        cmd_play(1); /* tells what is wrong */
+        return;
+    }
+    f.all = f.n > 0;
+    int r = run_form("Play Macro", 44, 6, it, LEN(it), 0, false), n = r == 1 ? atoi(f.s) : 0;
+    if (r == 2)
+        cmd_play(INT_MAX);
+    else if (n > 0)
+        cmd_play(n);
+}
+
 static void cmd_exit(void)
 {
     for (int i = 0; i < nbuf; i++)
@@ -5105,6 +5947,8 @@ static void cmd_help(void)
         "  Ctrl+A  all      Ctrl+X  cut      Ctrl+C  copy",
         "  Ctrl+V  paste    Ctrl+Z  undo     Ctrl+Y  redo",
         "  Ctrl+K  delete the line           Ctrl+D  duplicate the line",
+        "  Alt+Up, Alt+Down move the line or the selected lines",
+        "  Ctrl+/           make the lines comments, or text again",
         "  Tab and Shift+Tab indent the selected lines",
         "  Ins              insert or overwrite",
         "",
@@ -5119,6 +5963,17 @@ static void cmd_help(void)
         "  Regular expressions: . any character, [a-z] a set, \\d a digit,",
         "  * + ? repeat, ^ $ ends of the line, (...) a group, a|b either.",
         "  In the replacement \\1 is the first group and \\n a new line.",
+        "",
+        "Changes since the last save",
+        "  The left edge shows them: + a new line, ~ a changed line,",
+        "  - lines were deleted above this one.",
+        "  Alt+C  show them, and take back single changes",
+        "  Alt+N  next change                Alt+P  previous change",
+        "",
+        "Macros",
+        "  F9  start recording your keys, and F9 again to end",
+        "  F5  play them    Tools, Play Many Times repeats them.",
+        "  All that a macro did is one step of undo.",
         "",
         "Clipboard",
         "  Copied text also goes to the clipboard of your own computer if",
@@ -5139,6 +5994,7 @@ static bool cmd_enabled(int c)
     case C_PASTE: return clip.n > 0;
     case C_NEXT: case C_PREV: return f_find.n > 0;
     case C_NEXTFILE: return nbuf > 1;
+    case C_PLAY: case C_PLAYN: return nmacro > 0 && !recording;
     case C_RELOAD: return b->path != NULL;
     default: return true;
     }
@@ -5205,6 +6061,9 @@ static void run_cmd(int c)
         break;
     case C_DELLINE: delete_line(b); break;
     case C_DUPLINE: duplicate_line(b); break;
+    case C_LINEUP: move_lines(b, -1); break;
+    case C_LINEDOWN: move_lines(b, 1); break;
+    case C_COMMENT: toggle_comment(b); break;
     case C_FIND: cmd_find(); break;
     case C_NEXT:
     case C_PREV:
@@ -5218,6 +6077,12 @@ static void run_cmd(int c)
     case C_BRACKET: cmd_bracket(); break;
     case C_RELOAD: cmd_reload(); break;
     case C_TAIL: cmd_tail(); break;
+    case C_RECORD: cmd_record(); break;
+    case C_PLAY: cmd_play(1); break;
+    case C_PLAYN: cmd_play_many(); break;
+    case C_CHANGES: cmd_changes(); break;
+    case C_NEXTCHG: case C_PREVCHG: next_change(c == C_PREVCHG); break;
+    case C_MARKS: cfg.marks = !cfg.marks; config_save(); break;
     case C_SPLIT: split_window(); break;
     case C_OTHER:
         if (split)
@@ -5234,7 +6099,7 @@ static void run_cmd(int c)
     case C_NUMBERS: cfg.numbers = !cfg.numbers; config_save(); break;
     case C_SYNTAX: cfg.syntax = !cfg.syntax; config_save(); break;
     case C_NEXTFILE: set_cur((curbuf + 1) % nbuf); break;
-    case C_BLUE: case C_DARK: case C_LIGHT:
+    case C_BLUE: case C_DARK: case C_LIGHT: case C_GREEN: case C_AMBER:
         cfg.theme = c - C_BLUE;
         config_save();
         colors_init();
@@ -5317,6 +6182,9 @@ static const MItem M_EDIT[] = {
     {0, NULL, NULL, NULL},
     {C_DELLINE, "Delete &Line", "Ctrl+K", "Delete the line of the cursor"},
     {C_DUPLINE, "Duplicate L&ine", "Ctrl+D", "Copy the line of the cursor below it"},
+    {C_LINEUP, "Mo&ve Line Up", "Alt+Up", "Move the line, or the selected lines, up"},
+    {C_LINEDOWN, "Move Line Do&wn", "Alt+Down", "Move the line, or the selected lines, down"},
+    {C_COMMENT, "C&omment Lines", "Ctrl+/", "Make the selected lines comments, or text again"},
 };
 static const MItem M_SEARCH[] = {
     {C_FIND, "&Find...", "Ctrl+F", "Find text"},
@@ -5327,10 +6195,21 @@ static const MItem M_SEARCH[] = {
     {C_GOTO, "&Go to Line...", "Ctrl+G", "Move to a line by its number"},
     {C_BRACKET, "Matching &Bracket", "Ctrl+B", "Move to the partner of the bracket at the cursor"},
 };
+static const MItem M_TOOLS[] = {
+    {C_CHANGES, "Show &Changes...", "Alt+C", "Compare the text with the file on the disk"},
+    {C_NEXTCHG, "&Next Change", "Alt+N", "Go to the next place that has changed since the last save"},
+    {C_PREVCHG, "Pre&vious Change", "Alt+P", "Go to the previous place that has changed"},
+    {0, NULL, NULL, NULL},
+    {C_RECORD, "&Record Macro", "F9", "Remember the keys you press until F9 again"},
+    {C_PLAY, "&Play Macro", "F5", "Press the recorded keys again"},
+    {C_PLAYN, "Play &Many Times...", "", "Repeat the macro, or play it to the end of the file"},
+};
 static const MItem M_OPTIONS[] = {
     {C_BLUE, "&Blue", "", "Colors: the blue of MS-DOS Edit"},
     {C_DARK, "&Dark", "", "Colors: dark background"},
     {C_LIGHT, "&Light", "", "Colors: light background"},
+    {C_GREEN, "&Green Monitor", "", "Colors: an old green monitor"},
+    {C_AMBER, "A&mber Monitor", "", "Colors: an old amber monitor"},
     {0, NULL, NULL, NULL},
     {C_TAB, "Tab &Width...", "", "How wide a tab character is shown"},
     {C_SPACES, "Tab Inserts &Spaces", "", "The Tab key inserts spaces instead of a tab"},
@@ -5366,8 +6245,9 @@ static int menu_items(int m, const MItem **res)
     switch (m) {
     case 1: *res = M_EDIT; return LEN(M_EDIT);
     case 2: *res = M_SEARCH; return LEN(M_SEARCH);
-    case 4: *res = M_OPTIONS; return LEN(M_OPTIONS);
-    case 5: *res = M_HELP; return LEN(M_HELP);
+    case 4: *res = M_TOOLS; return LEN(M_TOOLS);
+    case 5: *res = M_OPTIONS; return LEN(M_OPTIONS);
+    case 6: *res = M_HELP; return LEN(M_HELP);
     default: break;
     }
     int n = 0;
@@ -5394,6 +6274,7 @@ static int menu_items(int m, const MItem **res)
     view[n++] = (MItem){C_NUMBERS, "&Line Numbers", "", "Show the number of each line"};
     view[n++] = (MItem){C_SYNTAX, "&Syntax Colors", "", "Color the code by its type"};
     view[n++] = (MItem){C_WRAP, "&Word Wrap", "Alt+Z", "Continue long lines on the next row"};
+    view[n++] = (MItem){C_MARKS, "&Change Marks", "", "Show at the left edge what has changed since the last save"};
     view[n++] = (MItem){0, NULL, NULL, NULL};
     view[n++] = (MItem){C_SPLIT, "S&plit Window", "F4", "Show two windows, or one again"};
     view[n++] = (MItem){C_OTHER, "&Other Window", "F7", "Go to the other window"};
@@ -5416,9 +6297,11 @@ static bool cmd_checked(int c)
     case C_NUMBERS: return cfg.numbers;
     case C_WRAP: return cfg.wrap;
     case C_SPLIT: return split;
+    case C_MARKS: return cfg.marks;
+    case C_RECORD: return recording;
     case C_TAIL: return b->tail;
     case C_SYNTAX: return cfg.syntax;
-    case C_BLUE: case C_DARK: case C_LIGHT: return cfg.theme == c - C_BLUE;
+    case C_BLUE: case C_DARK: case C_LIGHT: case C_GREEN: case C_AMBER: return cfg.theme == c - C_BLUE;
     case C_SPACES: return b->spaces;
     case C_INDENT: return cfg.indent;
     case C_CRLF: return b->crlf;
@@ -5533,7 +6416,7 @@ static int run_menu(int m, bool open)
                         open = true;
                     }
         } else if (e.key < 32) { /* a shortcut such as Ctrl+S works here too */
-            ipos--;
+            unread_key();
             return C_NONE;
         }
         if (pick >= 0 && cmd_enabled(it[pick].cmd))
@@ -5681,6 +6564,9 @@ static bool move_key(Buf *b, const Ev *e)
     }
     default: break;
     }
+    if (macro_many && e->key != K_HOME && e->key != K_END &&
+        (!pos_cmp(old, b->c) || (e->key == K_DOWN && b->c.y > old.y && b->c.y == b->n - 1 && !ln(b, b->c.y)->len)))
+        macro_fail = true; /* the start or the end of the file */
     if (extend && !b->sel) {
         b->an = old;
         b->sel = true;
@@ -5710,6 +6596,10 @@ static void handle(const Ev *e)
         insert_paste(b, &paste);
         return;
     }
+    if (e->mod == ALT && (k == K_UP || k == K_DOWN)) {
+        run_cmd(k == K_UP ? C_LINEUP : C_LINEDOWN);
+        return;
+    }
     if (move_key(b, e))
         return;
     if (e->mod & ALT) {
@@ -5725,6 +6615,14 @@ static void handle(const Ev *e)
             c = C_EXIT;
         if (k == 'z')
             c = C_WRAP;
+        if (k == '/')
+            c = C_COMMENT;
+        if (k == 'c')
+            c = C_CHANGES;
+        if (k == 'n')
+            c = C_NEXTCHG;
+        if (k == 'p')
+            c = C_PREVCHG;
         for (int i = 0; i < LEN(MENU_TITLE) && !c; i++)
             if (hot_letter(MENU_TITLE[i]) == k)
                 c = run_menu(i, true);
@@ -5742,7 +6640,7 @@ static void handle(const Ev *e)
         c = run_menu(0, false);
         break;
     case K_F10: c = run_menu(0, false); break;
-    case K_ENTER: new_line(b, cfg.indent && !input_pending()); return; /* not when text is streaming in */
+    case K_ENTER: new_line(b, cfg.indent && (playing || !input_pending())); return; /* not when text is streaming in */
     case K_BS: delete_key(b, true, false); return;
     case K_DEL:
         if ((e->mod & SHIFT) && has_sel(b))
@@ -5768,8 +6666,10 @@ static void handle(const Ev *e)
     case K_F3: c = e->mod & SHIFT ? C_PREV : C_NEXT; break;
     case K_F13: c = C_PREV; break; /* PuTTY: Shift+F3 */
     case K_F4: c = C_SPLIT; break;
+    case K_F5: c = C_PLAY; break;
     case K_F6: c = C_NEXTFILE; break;
     case K_F7: c = C_OTHER; break;
+    case K_F9: c = C_RECORD; break;
     case CT('b'): c = C_BRACKET; break;
     case CT('n'): c = C_NEW; break;
     case CT('o'): c = C_OPEN; break;
@@ -5783,6 +6683,7 @@ static void handle(const Ev *e)
     case CT('a'): c = C_SELALL; break;
     case CT('k'): c = C_DELLINE; break;
     case CT('d'): c = C_DUPLINE; break;
+    case 31: c = C_COMMENT; break; /* Ctrl+/ */
     case CT('f'): c = C_FIND; break;
     case CT('r'): c = C_REPLACE; break;
     case CT('g'): case CT('l'): c = C_GOTO; break;
@@ -5884,7 +6785,7 @@ static const char USAGE[] =
     "  +LINE               put the cursor on this line of the next file\n"
     "  -                   read the text from standard input\n"
     "  -f, --follow        show new lines as the files grow, like tail -f\n"
-    "  -t, --theme NAME    dark, blue or light\n"
+    "  -t, --theme NAME    dark, blue, light, green or amber\n"
     "      --color MODE    auto, true, 256, 16 or none\n"
     "      --ascii         do not use line drawing characters\n"
     "      --unicode       use them whatever the locale is\n"
@@ -5944,7 +6845,7 @@ int main(int argc, char **argv)
                 } else if (theme) {
                     cfg.theme = theme_find(argv[++i]);
                     if (cfg.theme < 0)
-                        fail("unknown theme '%s' (dark, blue, light)", argv[i]);
+                        fail("unknown theme '%s' (dark, blue, light, green, amber)", argv[i]);
                 } else if (color) {
                     const char *v = argv[++i];
                     int m = -1;
@@ -6042,6 +6943,7 @@ int main(int argc, char **argv)
             screen_flush();
         }
         Ev e;
+        macro_mark = nmacro;
         in_editor = true;
         get_event(&e);
         in_editor = false;
@@ -6059,6 +6961,8 @@ int main(int argc, char **argv)
         buf_free(bufs[i]);
     while (nhist)
         history_drop(nhist - 1);
+    macro_cut(0);
+    free(macro);
     free(match);
     free(back), free(front), free(out.s), free(paste.s), free(clip.s), free(folded.s);
     back = front = NULL;
