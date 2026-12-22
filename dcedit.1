@@ -1,0 +1,161 @@
+.TH DCEDIT 1 "December 2026" "dcedit 1.3.0" "User Commands"
+.SH NAME
+dcedit \- a text editor in the style of MS-DOS Edit
+.SH SYNOPSIS
+.B dcedit
+.RI [ OPTION ]...
+.RI [ +LINE ]
+.RI [ FILE ]...
+.br
+.I command
+.B | dcedit \-
+.SH DESCRIPTION
+.B dcedit
+is a text editor for terminals, also over SSH.
+It has menus, dialogs, a mouse and two windows.
+.B Esc
+opens the menus,
+.B F1
+shows the keys and
+.B Ctrl+P
+finds a command by its name.
+.PP
+Without a file it starts with an empty text.
+If
+.I FILE
+is a directory, a list of its files is shown.
+.SH OPTIONS
+.TP
+.BI + LINE
+Put the cursor on this line of the next file.
+.TP
+.B \-
+Read the text from standard input.
+.TP
+.BR \-f ", " \-\-follow
+Show new lines as the files grow, like
+.BR "tail \-f" .
+.TP
+.BR \-l ", " \-\-last
+Open the files and windows of the last time.
+.TP
+.BR \-t ", " \-\-theme " \fINAME\fR"
+Colors:
+.BR dark " (the default), " blue ", " light ", " green " or " amber .
+.TP
+.BI \-\-color " MODE"
+.BR auto ", " true ", " 256 ", " 16 " or " none .
+.TP
+.B \-\-ascii
+Do not use line drawing characters.
+.TP
+.B \-\-unicode
+Use them whatever the locale is.
+.TP
+.B \-\-no\-mouse
+Leave the mouse to the terminal.
+.TP
+.BR \-h ", " \-\-help
+Show a short help.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH KEYS
+These are the most important ones.
+The menus show the rest.
+.TP
+.B Esc, F10
+The menus.
+.TP
+.B Ctrl+S, Ctrl+O, Ctrl+W, Ctrl+Q
+Save, open, close, exit.
+.TP
+.B Ctrl+Z, Ctrl+Y
+Undo, redo.
+.TP
+.B Ctrl+X, Ctrl+C, Ctrl+V
+Cut, copy, paste.
+.TP
+.B Ctrl+F, F3, Ctrl+R
+Find, find next, replace.
+.TP
+.B Alt+L
+Show only the lines that have a text.
+.TP
+.B Alt+G, Alt+R
+Find in the files of a folder, show the results again.
+.TP
+.B Alt+M, Alt+J, Alt+K
+Set a bookmark, go to the next or previous one.
+.TP
+.B Alt+B, Alt+Shift+arrows
+Select a block between two columns.
+What is typed goes to all of its lines.
+.TP
+.B Alt+C, Alt+N, Alt+P
+Show the changes since the last save, go to the next or previous one.
+.TP
+.B F9, F5
+Record a macro, play it.
+.TP
+.B F4, F7
+Two windows, go to the other one.
+.SH FILES
+.TP
+.I ~/.config/dcedit/config
+The settings.
+The Options and View menus write them.
+Two of them are only here:
+.B backup
+is the number of seconds between backups of unsaved text (0 turns them off), and
+.B "history = no"
+stops
+.B dcedit
+from remembering files, bookmarks and sessions.
+.TP
+.I ~/.local/state/dcedit/
+Backups of unsaved text
+.RI ( *.bak ),
+the list of recent files with their bookmarks
+.RI ( recent )
+and the last session
+.RI ( session ).
+.SH ENVIRONMENT
+.TP
+.BR TERM ", " COLORTERM ", " NO_COLOR
+Tell which colors can be used.
+.TP
+.BR LC_ALL ", " LC_CTYPE ", " LANG
+If they name a character set other than UTF-8, only ASCII is drawn.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_STATE_HOME
+Used in place of
+.I ~/.config
+and
+.IR ~/.local/state .
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+The connection was lost or something failed; unsaved text was kept as a backup.
+.TP
+.B 2
+An option was wrong, or there was no terminal.
+.SH EXAMPLES
+.TP
+.B dcedit +42 main.c
+Open a file at line 42.
+.TP
+.B dcedit \-f /var/log/syslog
+Follow a log.
+.TP
+.B dmesg | dcedit \-
+Edit the output of a command.
+.TP
+.B EDITOR=dcedit git commit
+Use it as the editor of another program.
+.SH SEE ALSO
+.BR nano (1),
+.BR tail (1)

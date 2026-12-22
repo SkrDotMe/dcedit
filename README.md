@@ -15,6 +15,18 @@ Two windows: source code above, a log that is being followed below.
 
 ![Two windows](screenshots/split.png)
 
+Any command by a part of its name.
+
+![Finding a command](screenshots/palette.png)
+
+Only the lines of a log that have a text.
+
+![Filtering lines](screenshots/filter.png)
+
+A regular expression in all files of a folder.
+
+![Results of a folder](screenshots/folder.png)
+
 The File menu with the recent files.
 
 ![The File menu](screenshots/menu.png)
@@ -35,12 +47,13 @@ You need a C compiler and make.
 
 ```sh
 make
-sudo make install          # optional, installs to /usr/local/bin
+sudo make install          # optional, installs to /usr/local
 ```
 
 `make static` builds `dcedit-static`, a single file without any shared
 libraries. You can copy it to other Linux machines with the same processor
-architecture. `make test` runs the tests; it needs python3 and tmux.
+architecture. `make install` also installs the manual page (`man dcedit`) and
+completion of the options for bash and zsh. `make test` runs the tests; it needs python3 and tmux.
 
 ## Usage
 
@@ -49,24 +62,31 @@ dcedit                          # new file
 dcedit notes.txt app.conf       # one or more files
 dcedit +42 main.c               # put the cursor on line 42
 dcedit /etc                     # choose a file from a directory
+dcedit -l                       # the files and windows of the last time
 dmesg | dcedit -                # edit the output of a command
 dcedit -f /var/log/syslog       # follow a log, like tail -f
 ssh -t server dcedit file.txt   # run it on another machine
 EDITOR=dcedit git commit        # as the editor of other programs
 ```
 
-Press `Esc` for the menus and `F1` for the keys. The line at the bottom explains
+Press `Esc` for the menus and `F1` for the keys. You need not remember any other:
+`Ctrl+P` finds a command or a file when you type a part of its name. The line at the bottom explains
 each menu item.
 
 | Key | |
 |---|---|
 | `Esc`, `F10`, `Alt`+letter | menus |
+| `Ctrl+P` | find a command or a file by its name, or type the number of a line |
 | `Ctrl+N` `Ctrl+O` `Ctrl+S` `Ctrl+W` `Ctrl+Q` | new, open, save, close, exit |
 | `Ctrl+Z` `Ctrl+Y` | undo, redo |
 | `Ctrl+X` `Ctrl+C` `Ctrl+V` `Ctrl+A` | cut, copy, paste, select all |
 | `Shift`+arrows, or `F8` and then arrows | select |
 | `Ctrl+F` `F3` `Shift+F3` `Ctrl+R` | find, next, previous, replace |
+| `Alt+L` | show only the lines that have a text |
+| `Alt+G` `Alt+R` | find in the files of a folder, show the results again |
+| `Alt+M` `Alt+J` `Alt+K` | set a bookmark, go to the next or previous one |
 | `Ctrl+G` `Ctrl+B` | go to a line, or to the matching bracket |
+| `Alt+Shift`+arrows, or `Alt+B` and then arrows | select a block between two columns |
 | `Ctrl+K` `Ctrl+D` | delete or duplicate the line |
 | `Alt+Up` `Alt+Down` | move the line or the selected lines |
 | `Ctrl+/` | make the lines comments, or text again |
@@ -74,6 +94,7 @@ each menu item.
 | `F6`, `Alt+1` to `Alt+9` | switch between open files |
 | `F4` `F7` | split the window, go to the other window |
 | `Alt+Z` | wrap long lines |
+| `Alt+I` | show tabs, and spaces at the ends of lines |
 | `Alt+C` `Alt+N` `Alt+P` | show the changes, go to the next or previous one |
 | `F9` `F5` | record a macro, play it |
 
@@ -83,6 +104,7 @@ select with the mouse as the terminal does, or start with `--no-mouse`.
 | Option | |
 |---|---|
 | `-f`, `--follow` | show new lines as the files grow |
+| `-l`, `--last` | open the files and windows of the last time |
 | `-t`, `--theme NAME` | `dark` (the default), `blue`, `light`, `green` or `amber` |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
 | `--ascii`, `--unicode` | draw lines with ASCII or with line characters |
@@ -91,7 +113,7 @@ select with the mouse as the terminal does, or start with `--no-mouse`.
 The choices of the Options and View menus are kept in `~/.config/dcedit/config`.
 Two settings are only in that file: `backup = 30` is the number of seconds
 between backups of unsaved text, and `history = no` stops dcedit from remembering
-recent files. `0` as the number of seconds turns the timed backups off.
+recent files, bookmarks and sessions. `0` as the number of seconds turns the timed backups off.
 
 ## Features
 
@@ -99,6 +121,20 @@ recent files. `0` as the number of seconds turns the timed backups off.
   you are at. Regular expressions are the extended ones of POSIX, and also `\w`,
   `\d` and `\t`. In the replacement `\1` to `\9` are the groups, `\0` is the whole
   match and `\n` starts a new line.
+- **Filter Lines** (`Alt+L`) shows only the lines that have a text, or only those
+  that do not. `Enter` goes to the line, and `Ctrl+N` makes a new file of the lines.
+  While a log is followed, its new lines appear here too.
+- **Find in Folder** (`Alt+G`) searches the files of a folder and of the folders in it,
+  and `Enter` opens a result. It uses the unsaved text of open files, and leaves out
+  binary files, `.git` and symbolic links.
+- **Blocks between two columns.** Hold `Alt+Shift` and move, drag with `Alt` and the
+  mouse, or press `Alt+B`. What you type goes to every line of the block. Cut, copy and
+  paste handle it as a rectangle. `Esc` ends it.
+- **Bookmarks** (`Alt+M`) are a square at the left edge. They move with their lines and
+  are still there when you open the file again.
+- **The last session** comes back with `dcedit -l` or File, Open Last Session, also
+  after a lost connection. Options, Reopen Last Session does it whenever you start
+  dcedit without a file name.
 - **Two windows** show two files, or two places of the same file. Drag the border
   between them with the mouse to change their size.
 - **Files you may not write to** can be saved with sudo. It asks for the password
@@ -111,6 +147,8 @@ recent files. `0` as the number of seconds turns the timed backups off.
   Tools, Play Many Times repeats them a number of times or to the end of the file.
   `Ctrl+Z` takes back all that a macro did, and `Esc` stops it. Clicks of the mouse are
   not recorded, and the macro is forgotten when you leave the editor.
+- **Invisible characters.** `Alt+I` shows tabs, no-break spaces and the spaces at the
+  ends of lines. Edit, Trim Line Ends removes the last ones.
 - **Comments.** `Ctrl+/` knows the comment marks of the file type, and uses `#` if it
   does not know the type.
 - **Unsaved text is backed up** every 30 seconds to `~/.local/state/dcedit`. After

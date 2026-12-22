@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for dcedit: runs it in tmux, sends keys and checks the screen and the
 files.  Usage: test_dcedit.py ./dcedit-debug"""
-import glob, os, pty, random, re, shutil, signal, subprocess, sys, tempfile, time
+import glob, os, pty, random, re, shutil, signal, subprocess, sys, tempfile, time, traceback
 
 BIN = os.path.abspath(sys.argv[1])
 TMP = tempfile.mkdtemp(prefix="dcedit-test-")
@@ -20,7 +20,11 @@ class Ed:
         cmd = "%s env -u XDG_STATE_HOME XDG_CONFIG_HOME=%s/cfg HOME=%s LANG=C.UTF-8 %s %s %s 2>%s; echo EXIT=$?; sleep 60" % (
             pre, TMP, TMP, env, BIN, " ".join(args), self.log)
         tmux("kill-server")
-        r = tmux("new-session", "-d", "-x", str(w), "-y", str(h), "-c", TMP, cmd)
+        for _ in range(20):
+            r = tmux("new-session", "-d", "-x", str(w), "-y", str(h), "-c", TMP, cmd)
+            if b"server exited" not in r.stderr:
+                break
+            time.sleep(0.1)  # the old server was still closing
         assert r.returncode == 0, r.stderr
         tmux("set", "-g", "status", "off")
         tmux("set", "-sg", "escape-time", "0")
@@ -1041,6 +1045,330 @@ def test_monitor_themes():
         assert "theme = " + theme in open(os.path.join(TMP, "cfg/dcedit/config")).read()
         e.quit()
 
+
+def saved(e, name, want):
+    e.keys("C-s")
+    e.wait("Saved")
+    eq(read(name), want.encode())
+
+
+ALT_SHIFT = {k: b"\x1b[1;4" + c for k, c in (("up", b"A"), ("down", b"B"), ("right", b"C"), ("left", b"D"), ("end", b"F"))}
+
+
+def test_invisibles():
+    path("iv", "\ta b\nx \t \nn\u00a0b\n   \n")
+    e = Ed("iv")
+    e.keys("M-i")
+    s = e.screen()
+    assert "│→       a b  " in s and "│x·→     ·  " in s and "│n␣b" in s and "│···  " in s, s
+    assert "invisibles = on" in read("cfg/dcedit/config").decode()
+    e.keys("M-e", "e")
+    e.wait("end of 2 lines")
+    saved(e, "iv", "\ta b\nx\nn\u00a0b\n\n")
+    e.keys("M-e", "e")
+    e.wait("No line ends")
+    e.keys("C-z", "C-Home", "Down", "M-e", "e")
+    saved(e, "iv", "\ta b\nx\nn\u00a0b\n\n")
+    e.keys("C-z", "C-z", "C-Home", "S-Down", "S-Down", "M-e", "e")  # only the selected lines
+    saved(e, "iv", "\ta b\nx\nn\u00a0b\n   \n")
+    e.quit()
+
+
+def test_bookmarks():
+    path("bm", "".join("line %d\n" % i for i in range(1, 31)))
+    e = Ed("bm")
+    e.keys("M-j")
+    e.wait("There are no bookmarks")
+    e.keys("Down", "M-m", "Down", "Down", "Down", "M-m", "C-End", "Up", "M-m")
+    s = e.screen()
+    assert "■line 30" in s
+    e.keys("M-j")
+    assert "Line:2 " in e.wait("Bookmark 1 of 3")
+    e.keys("M-k")
+    assert "Line:30 " in e.wait("Bookmark 3 of 3")
+    e.keys("M-k")
+    assert "Line:5 " in e.wait("Bookmark 2 of 3")
+    e.keys("C-Home", "Enter", "Enter", "M-j")  # they move with their lines
+    s = e.wait("Bookmark 1 of 3")
+    assert "Line:4 " in s and "■line 2 " in s and "■line 5 " in s, s
+    e.raw(UP).raw(DOWN).raw(DOWN)
+    s = e.screen()
+    assert "■line 2 " in s and "~line 3" not in s and s.count("■") == 2, s
+    e.keys("C-Home", "Down", "Down", "Down").raw(DOWN).raw(DOWN)  # line 3 is moved over line 2
+    assert e.screen().count("■line") == 2
+    e.keys("M-j", "C-k")  # the line and its mark go away
+    s = e.screen()
+    assert s.count("■") == 1, s
+    e.keys("Escape", "Escape", "M-s", "m")
+    e.wait("2 bookmarks removed")
+    assert "■" not in e.screen()
+    e.quit("d")
+    # they are remembered
+    e = Ed("bm")
+    e.keys("C-Home", "Down", "M-m", "C-End", "M-m")
+    e.quit()
+    assert ",1,30 " in open(os.path.join(TMP, ".local/state/dcedit/recent")).read()
+    e = Ed("bm")
+    e.keys("C-Home")
+    assert "■line 2" in e.screen()
+    e.keys("M-j", "M-j")
+    assert "Line:31" in e.wait("Bookmark 2 of 2")
+    # a file that is read again keeps them
+    path("bm", "".join("LINE %d\n" % i for i in range(1, 6)))
+    e.wait("read again", t=6)
+    e.keys("C-Home")
+    s = e.screen()
+    assert "■LINE 2" in s and "■  " in s and s.count("■") == 2, s  # and the end of the file
+    e.quit()
+
+
+def test_palette():
+    path("pal1.txt", "one\n" * 20)
+    path("pal2.txt", "two\n")
+    e = Ed("pal1.txt", "pal2.txt")
+    e.keys("C-p")
+    s = e.wait("Find a Command")
+    assert "New  (File)" in s and "Ctrl+N" in s, s
+    e.text("dup li").keys("Enter")
+    assert "│one" in e.screen() and "+one" in e.screen()
+    e.keys("C-z", "C-p").text("PAL2").keys("Enter")
+    assert "│two" in e.screen()
+    e.keys("M-1", "C-p").text("17").keys("Enter")
+    assert "Line:17 " in e.screen()
+    e.keys("C-p").text("trim")
+    assert "Remove spaces" in e.screen()
+    e.keys("Escape", "C-p").text("cut").keys("Enter")
+    e.wait("cannot be used now")
+    e.keys("C-p").text("xyzzy")
+    e.wait("nothing has this name")
+    e.keys("Enter", "Escape", "C-p").text("numbers")
+    e.click_text("Line Numbers")
+    assert "│  1 one" in e.keys("C-Home").screen()
+    e.keys("C-p").text("green mon").keys("Enter").screen()
+    assert "theme = green" in read("cfg/dcedit/config").decode()
+    e.quit()
+
+
+def test_session():
+    path("se1", "".join("one %d\n" % i for i in range(100)))
+    path("se2", "".join("two %d\n" % i for i in range(100)))
+    path("se3", "three\n")
+    e = Ed("-l")
+    e.wait("no earlier session")
+    e.quit()
+    e = Ed("se1", "se2", "se3")
+    e.keys("C-g").text("50").keys("Enter", "F4", "F7", "M-2", "C-g").text("70").keys("Enter")
+    s = e.screen()
+    assert "two 69" in s and "one 49" in s, s
+    e.quit()
+    os.unlink(path("se3"))
+    e = Ed("--last")
+    s = e.wait("2 files opened again; 1 no longer exists")
+    assert "two 69" in s and "one 49" in s and "├" in s and "Line:70" in s, s
+    e.keys("F7")
+    assert "Line:50" in e.screen()
+    e.keys("F4").kill(signal.SIGHUP)  # a lost connection
+    e.wait("EXIT=")
+    e = Ed()
+    assert "Untitled" in e.screen()
+    e.keys("M-f", "i")
+    s = e.wait("2 files opened again")
+    assert "├" not in s and "one 49" in s, s
+    e.keys("M-o", "r").screen()
+    assert "session = on" in read("cfg/dcedit/config").decode()
+    e.quit()
+    e = Ed()
+    assert "Line:50" in e.wait("2 files opened again")
+    e.quit()
+    path("se4", "four\n")
+    e = Ed("se4")
+    s = e.screen()
+    assert "│four" in s and "1/" not in s
+    e.keys("M-f", "i")
+    e.wait("1/3", "3/3", "2/3")
+    e.quit()
+    e = Ed("-l", "se1")
+    s = e.screen()
+    assert " se1 " in s and "1/3" in s, s
+    e.quit()
+
+
+def test_filter():
+    path("fl.log", "".join("%s %d\n" % ("Error" if i % 10 == 0 else "ok", i) for i in range(1, 101)) + "x" * 200 + "error\n")
+    e = Ed("fl.log")
+    e.keys("C-g").text("42").keys("Enter", "M-l").text("error")
+    s = e.wait("fl.log: 11 of 101 lines")
+    assert "     50 Error 50" in s and "ok" not in s and "    101 " in s and "xxerror" in s, s
+    e.keys("Enter")  # the nearest one after the cursor
+    s = e.screen()
+    assert "Line:50 " in s and "Enter=" not in s, s
+    e.keys("F3")
+    assert "Line:60 " in e.screen()
+    e.keys("M-l", "M-m")
+    e.wait("0 of 101", "1 of 101")
+    e.keys("M-m", "M-r", "C-a").text("^(error|ok) 9.$")
+    e.wait("10 of 101")
+    e.keys("C-a").text("(")
+    s = e.screen()
+    assert ": 0 of 101" in s, s
+    e.keys("M-r", "C-a").text("error").keys("M-l")  # the lines without it
+    s = e.wait("90 of 101")
+    assert "Error" not in s, s
+    e.keys("Down", "Down", "Enter")
+    e.wait("Line:")
+    e.keys("M-l", "M-l", "C-a").text("error 1").keys("C-n")
+    s = e.wait("in a new file")
+    assert "Error 10" in s and "Error 100" in s and "Error 20" not in s, s
+    e.keys("C-w", "d")
+    # clicks
+    e.keys("M-l", "C-a").text("ok 9")
+    e.wait("10 of 101")
+    e.click_text("[ ] Whole")
+    e.wait("1 of 101")
+    e.click_text("[x] Whole")
+    e.wait("10 of 101")
+    e.mouse(20, 6).mouse(20, 6)
+    assert "Line:92 " in e.screen()
+    e.quit()
+
+
+def test_filter_follows():
+    path("fo.log", "".join("%s %d\n" % ("warn" if i % 3 == 0 else "info", i) for i in range(300)))
+    e = Ed("-f", "fo.log")
+    e.keys("M-l").text("warn")
+    s = e.wait("100 of 300")
+    assert "warn 297" in s and "warn 0 " not in s, s
+    with open(path("fo.log"), "a") as f:
+        f.write("info 300\nwarn new\nwa")
+    s = e.wait("101 of 303", "101 of 302")
+    assert "warn new" in s
+    with open(path("fo.log"), "a") as f:
+        f.write("rn joined\n")
+    s = e.wait("102 of 303")
+    assert "warn joined" in s, s
+    path("fo.log", "warn rotated\n")
+    s = e.wait("1 of 1 lines")
+    assert "warn rotated" in s and "297" not in s
+    e.keys("Escape")
+    e.quit()
+
+
+def test_folder():
+    shutil.rmtree(path("dir"), ignore_errors=True)
+    os.makedirs(path("dir/sub/deep"))
+    os.makedirs(path("dir/.git"))
+    path("dir/a.c", "int foo;\nfoo bar\n")
+    path("dir/b.txt", "no\n" * 10 + "   Foo here\n")
+    path("dir/sub/c.c", "x" * 500 + "foo" + "y" * 5000 + "\n")
+    path("dir/sub/deep/l1", "yö foo\r\n".encode("latin-1"))
+    path("dir/.git/config", "foo\n")
+    path("dir/bin", b"foo\0foo\n")
+    os.symlink("..", path("dir/sub/loop"))
+    os.mkfifo(path("dir/pipe"))
+    e = Ed("dir/a.c")
+    e.text("foo ")  # unsaved text counts
+    e.keys("M-r")
+    e.keys("Escape", "Escape", "M-g")
+    s = e.wait("Find in Folder")
+    assert TMP + "/dir" in s.replace("│", ""), s
+    e.text("foo").keys("Enter")
+    s = e.wait("foo: 5 lines in 4 of 5 files")
+    assert "      1 foo int foo;" in s and "     11 Foo here" in s and "yö foo" in s and "xxfooyy" in s, s
+    assert "sub/c.c" in s and "sub/deep/l1" in s and ".git" not in s and "bin" not in s, s
+    e.keys("Tab", "Down", "Enter")
+    s = e.screen()
+    assert "b.txt" in s and "Line:11  Col:7" in s, s
+    e.keys("M-r")
+    s = e.wait("foo: 5 lines")
+    e.keys("Tab", "Enter")  # the name of a file opens its first line
+    assert "Line:1  Col:504" in e.screen()
+    e.keys("M-g").text("foo").keys("Tab", "Tab").text("*.c, *.h").keys("Tab", "Space", "Enter")
+    s = e.wait("foo: 3 lines in 2 of 2 files")
+    e.keys("Escape", "M-g").text("nothing at all").keys("Enter")
+    e.wait("Nothing was found in")
+    e.keys("Escape", "M-g").text("foo").keys("Tab").text("/nowhere").keys("Enter")
+    e.wait("Cannot search in")
+    e.keys("Enter", "Escape", "M-g").text("(").keys("M-r", "Enter")
+    e.wait("is not valid")
+    e.keys("Enter", "Escape")
+    e.quit("d")
+
+
+def test_columns():
+    path("co", "one two\nx\n\nfour five\n")
+    e = Ed("co")
+    e.raw(ALT_SHIFT["down"] * 3)
+    assert "COLUMN" in e.screen()
+    e.raw(b"- ")
+    s = e.screen()
+    assert "~- one two" in s and "~- x" in s and "~- four" in s, s
+    e.keys("BSpace").text("> ")
+    saved(e, "co", "-> one two\n-> x\n-> \n-> four five\n")
+    e.keys("C-z")  # typing in a block is one step
+    s = e.screen()
+    assert "~one two" in s and "~x " in s and "~four" in s, s
+    # a block: cut and paste, short lines are filled
+    e.keys("C-Home", "Right").raw(ALT_SHIFT["right"] * 2 + ALT_SHIFT["down"] * 3).keys("C-x")
+    saved(e, "co", "o two\nx\n\nfr five\n")
+    e.keys("Escape", "C-Home", "End", "C-v")
+    saved(e, "co", "o twone\nx\n\nfr fiouve\n")
+    e.keys("C-z", "C-End", "C-v")  # new lines at the end
+    saved(e, "co", "o two\nx\n\nfr five\nne\n\n\nou\n")
+    e.quit()
+
+    # past the ends of lines; F8-like start, typing at the right edge, Esc
+    path("co", "abc\na\n\nabcdef\n")
+    e = Ed("co")
+    e.keys("C-Home", "M-b")
+    e.wait("Move to select a block")
+    e.keys("Down", "Down", "Down", "End", "Right", "Right")
+    s = e.screen()
+    assert "COLUMN" in s and "Col:9" in s, s
+    e.keys("Escape", "Escape", "Escape")
+    assert "COLUMN" not in e.screen()
+    e.keys("C-Home", "End").raw(ALT_SHIFT["down"] * 3).text("|").text("!")
+    saved(e, "co", "abc|!\na  |!\n   |!\nabc|!def\n")
+    e.keys("Delete", "BSpace")
+    saved(e, "co", "abc|\na  |\n   |\nabc|ef\n")
+    e.paste("1\n22\n3\n4")  # a line for each
+    saved(e, "co", "abc|1\na  |22\n   |3\nabc|4 ef\n")
+    e.paste("Z")
+    e.keys("Down").text("q")  # an arrow ends it
+    e.keys("C-s")
+    e.wait("Saved")
+    assert read("co").count(b"Z") == 4 and read("co").count(b"q") == 1, read("co")
+    e.keys("M-z", "M-b")
+    e.wait("word wrap")
+    e.keys("M-z")
+    e.quit()
+
+    # wide letters, tabs and the mouse
+    path("co", "\tx\n日本語\nabcdefghij\n")
+    e = Ed("co")
+    e.keys("C-End", "Up", "Right", "Right").raw(ALT_SHIFT["up"] * 2).text("12")
+    saved(e, "co", "12\tx\n日12本語\nab12cdefghij\n")
+    e.keys("C-z")
+    e.mouse(3, 2, 8, up=False).mouse(7, 4, 40, up=False).raw(b"\x1b[<8;8;5m")
+    assert "COLUMN" in e.screen()
+    e.keys("Delete")
+    saved(e, "co", "\tx\n日\nabghij\n")
+    e.mouse(3, 2, 8)
+    assert "COLUMN" not in e.screen()
+    e.quit()
+
+    # commands on the lines of a block
+    path("co.c", "a;\nb;\nc;\nd;\n")
+    e = Ed("co.c")
+    e.raw(ALT_SHIFT["down"]).raw(DOWN).text("X")
+    saved(e, "co.c", "c;\nXa;\nXb;\nd;\n")
+    e.raw(COMMENT)
+    assert "COLUMN" not in e.screen()
+    saved(e, "co.c", "c;\n// Xa;\n// Xb;\nd;\n")
+    e.keys("Enter").text("k").keys("C-z", "C-z", "C-z", "C-z", "C-z")
+    saved(e, "co.c", "a;\nb;\nc;\nd;\n")
+    e.quit()
+
+
 def test_random_keys():
     """Random editing must undo back to the original file."""
     seed = int(os.environ.get("SEED", "7"))
@@ -1058,7 +1386,9 @@ def test_random_keys():
                  b"\x1bz", b"\x1bOS", b"\x1b[18~", b"\x02", b"\x1b[<0;9;13M", b"\x1b[<0;9;9M", b"\x1b[<32;20;12M",
                  b"\x1b[<0;20;12m", b"\x1b[<64;5;5M",
                  b"\x1b[<65;5;5M", b"\x1b[<65;5;18M", b"\x1b[1;3A", b"\x1b[1;3B", b"\x1f", b"\x1bn", b"\x1bp",
-                 b"\x1b[20~", b"\x1b[15~"]
+                 b"\x1b[20~", b"\x1b[15~", b"\x1bb", b"\x1bi", b"\x1bm", b"\x1bj", b"\x1bk", b"\x1bee",
+                 b"\x1b[1;4A", b"\x1b[1;4B", b"\x1b[1;4C", b"\x1b[1;4D", b"\x1b[1;4F", b"\x1b[<8;9;9M", b"\x1b[<40;14;14M"]
+        edits += edits[-7:]
         for _ in range(40):
             e.raw(b"".join(rnd.choice(moves if rnd.random() < .5 else edits) for _ in range(40)))
             e.wait("F1=Help", "Line:")
@@ -1102,7 +1432,8 @@ def main():
             print("ok   ", name[5:], flush=True)
         except AssertionError as x:
             failed += 1
-            print("FAIL ", name[5:], str(x), flush=True)
+            line = [t.lineno for t in traceback.extract_tb(x.__traceback__) if t.name.startswith("test_")][-1]
+            print("FAIL ", name[5:], "line %d:" % line, str(x), flush=True)
     tmux("kill-server")
     shutil.rmtree(TMP, ignore_errors=True)
     print("%d tests, %d failed" % (count, failed))

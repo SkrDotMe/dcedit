@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <locale.h>
 #include <poll.h>
@@ -34,7 +35,7 @@
 #include <unistd.h>
 #include <wchar.h>
 
-#define VERSION "1.2.0"
+#define VERSION "1.3.0"
 #define LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* ---- 1 utilities ------------------------------------------------------ */
@@ -279,6 +280,8 @@ typedef struct {
     int   n, gs, gl, cap; /* lines, gap start, gap length, table size */
     Pos   c, an;          /* cursor, selection anchor */
     bool  sel, mark;
+    bool  col;    /* the selection is a block between two columns, see "columns" */
+    int   ca, cc; /* the columns of its corners: of an and of c */
     int   want; /* column that up and down try to keep, -1: none */
     int   top, topx, left; /* first visible line, and the byte its first visible row starts at */
     bool  follow; /* scroll to the cursor */
@@ -294,6 +297,9 @@ typedef struct {
     int   nhunk;
     uint32_t hunk_changes; /* value of `changes` when the hunks were made */
     bool  hunk_slow;
+    int  *bm; /* bookmarks: lines in order */
+    int   nbm, bmcap;
+    uint32_t inner; /* counts the changes that are not just new text at the end */
     uint32_t play_grp; /* the last step of undo before a macro */
     Op   *op;
     int   nop, opcap, upos, saved;
@@ -323,8 +329,8 @@ typedef struct {
  * other half of a split screen is kept here. */
 typedef struct {
     Pos  c, an;
-    bool sel, mark, follow;
-    int  want, top, topx, left;
+    bool sel, mark, follow, col;
+    int  ca, cc, want, top, topx, left;
 } View;
 
 static bool split;
@@ -334,13 +340,14 @@ static Buf *other_buf;  /* its file */
 
 static View view_get(const Buf *b)
 {
-    return (View){b->c, b->an, b->sel, b->mark, b->follow, b->want, b->top, b->topx, b->left};
+    return (View){b->c, b->an, b->sel, b->mark, b->follow, b->col, b->ca, b->cc, b->want, b->top, b->topx, b->left};
 }
 
 static void view_set(Buf *b, View v)
 {
     b->c = v.c, b->an = v.an;
     b->sel = v.sel, b->mark = v.mark, b->follow = v.follow;
+    b->col = v.col, b->ca = v.ca, b->cc = v.cc;
     b->want = v.want, b->top = v.top, b->topx = v.topx, b->left = v.left;
 }
 
@@ -699,10 +706,74 @@ static int line_mark(const Buf *b, int y)
     return y == b->n - 1 && lo < b->nhunk ? '-' : 0; /* the end of the file was deleted */
 }
 
+/* Bookmarks move with their lines. */
+#define MAX_MARKS 1000
+
+static int mark_find(const Buf *b, int y) /* the first one at y or after it */
+{
+    int i = 0;
+    while (i < b->nbm && b->bm[i] < y)
+        i++;
+    return i;
+}
+
+static bool mark_at(const Buf *b, int y)
+{
+    int i = mark_find(b, y);
+    return i < b->nbm && b->bm[i] == y;
+}
+
+static bool mark_set(Buf *b, int y, bool on)
+{
+    int i = mark_find(b, y);
+    bool is = i < b->nbm && b->bm[i] == y;
+    if (on == is)
+        return true;
+    if (!on) {
+        memmove(b->bm + i, b->bm + i + 1, (size_t)(b->nbm - i - 1) * sizeof *b->bm);
+        b->nbm--;
+        return true;
+    }
+    if (b->nbm == MAX_MARKS)
+        return false;
+    if (b->nbm == b->bmcap)
+        b->bm = xrealloc(b->bm, (size_t)(b->bmcap = b->bmcap * 2 + 16) * sizeof *b->bm);
+    memmove(b->bm + i + 1, b->bm + i, (size_t)(b->nbm - i) * sizeof *b->bm);
+    b->bm[i] = y;
+    b->nbm++;
+    return true;
+}
+
+static void marks_insert(Buf *b, Pos p, Pos e)
+{
+    for (int i = mark_find(b, p.y); i < b->nbm; i++)
+        if (b->bm[i] > p.y || (!p.x && !e.x)) /* whole lines were put above it */
+            b->bm[i] += e.y - p.y;
+}
+
+/* `tail`: something is left of line e.y */
+static void marks_delete(Buf *b, Pos p, Pos e, bool tail)
+{
+    int n = mark_find(b, p.y);
+    if (p.y == e.y)
+        return;
+    for (int i = n; i < b->nbm; i++) {
+        int y = b->bm[i];
+        if (y == p.y ? !p.x && !e.x : y < e.y || (y == e.y && p.x && !tail))
+            continue; /* the line is gone */
+        y -= y > p.y ? e.y - p.y : 0;
+        if (!n || b->bm[n - 1] != y)
+            b->bm[n++] = y;
+    }
+    b->nbm = n;
+}
+
 static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
 {
     base_touch(b);
+    b->inner += p.y < b->n - 1;
     Pos e = insert_lines(b, p, s, n);
+    marks_insert(b, p, e);
     base_changed(b, p.y, e.y);
     hl_note(b, p.y, e.y, true);
     b->changes++;
@@ -714,6 +785,8 @@ static Pos raw_insert(Buf *b, Pos p, const char *s, size_t n)
 static void raw_delete(Buf *b, Pos p, Pos e)
 {
     base_touch(b);
+    b->inner++;
+    marks_delete(b, p, e, e.x < (int)ln(b, e.y)->len);
     delete_lines(b, p, e);
     base_changed(b, p.y, p.y);
     hl_note(b, p.y, e.y, false);
@@ -745,7 +818,7 @@ static char *get_range(const Buf *b, Pos p, Pos e, size_t *len)
 /* ---- 4 undo ----------------------------------------------------------- */
 
 #define UNDO_BYTES ((size_t)256 << 20)
-enum { JOIN_NONE, JOIN_TYPE, JOIN_BACK, JOIN_DEL };
+enum { JOIN_NONE, JOIN_TYPE, JOIN_BACK, JOIN_DEL, JOIN_COLUMN };
 
 static bool is_dirty(const Buf *b) { return b->upos != b->saved || b->meta_dirty; }
 
@@ -918,6 +991,7 @@ static void buf_free(Buf *b)
     for (int i = 0; i < b->nop; i++)
         free(b->op[i].s);
     base_set(b, BASE_NONE);
+    free(b->bm);
     free(b->op);
     free(b->a);
     free(b->blob);
@@ -1048,9 +1122,9 @@ static const uint8_t THEME[LEN(THEME_NAME)][A_COUNT][2] = {
 
 static struct {
     int  theme, tab;
-    bool numbers, syntax, spaces, indent, wrap, marks, history;
+    bool numbers, syntax, spaces, indent, wrap, marks, history, blanks, session;
     int  backup; /* seconds, 0: off */
-} cfg = {1, 8, false, true, false, true, false, true, true, 30};
+} cfg = {.theme = 1, .tab = 8, .syntax = true, .indent = true, .marks = true, .history = true, .backup = 30};
 
 static int  color_mode = CM_256;
 static bool ascii_only, use_mouse = true;
@@ -2602,10 +2676,20 @@ static void rescue_report(int n, const char *p)
         fprintf(stderr, "dcedit: unsaved changes were kept; open the file again to get them back\n");
 }
 
+static void session_save(void);
+static void history_note(const Buf *b);
+
 static void hangup(void)
 {
     char p[PATH_MAX] = "";
     int n = rescue(p, sizeof p);
+    for (int i = 0; i < nbuf; i++)
+        if (i != curbuf)
+            history_note(bufs[i]);
+    if (nbuf) {
+        history_note(cur());
+        session_save();
+    }
     term_restore();
     rescue_report(n, p);
     _exit(1);
@@ -2680,6 +2764,10 @@ static void config_load(void)
             cfg.wrap = on;
         else if (!strcmp(k, "marks"))
             cfg.marks = on;
+        else if (!strcmp(k, "invisibles"))
+            cfg.blanks = on;
+        else if (!strcmp(k, "session"))
+            cfg.session = on;
         else if (!strcmp(k, "history"))
             cfg.history = on;
         else if (!strcmp(k, "backup"))
@@ -2696,18 +2784,20 @@ static void config_save(void)
         return;
     fprintf(f, "# dcedit settings, written by the Options and View menus\n"
                "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\nwrap = %s\nmarks = %s\n"
+               "invisibles = %s\nsession = %s\n"
                "# remember recent files and the place in them\nhistory = %s\n"
                "# seconds between automatic backups of unsaved text, 0 = off\nbackup = %d\n",
             THEME_NAME[cfg.theme], cfg.tab, cfg.numbers ? "on" : "off", cfg.syntax ? "on" : "off",
             cfg.spaces ? "on" : "off", cfg.indent ? "on" : "off", cfg.wrap ? "on" : "off",
-            cfg.marks ? "on" : "off", cfg.history ? "on" : "off", cfg.backup);
+            cfg.marks ? "on" : "off", cfg.blanks ? "on" : "off", cfg.session ? "on" : "off", cfg.history ? "on" : "off", cfg.backup);
     fclose(f);
 }
 
-/* recent files, newest first: "LINE BYTE PATH" */
+/* recent files, newest first: "LINE BYTE[,BOOKMARK]... PATH" */
 #define HISTORY 50
 static struct {
     int   line, x;
+    char *marks; /* ",LINE,LINE" */
     char *path;
 } hist[HISTORY];
 static int nhist;
@@ -2715,13 +2805,14 @@ static int nhist;
 static void history_drop(int i)
 {
     free(hist[i].path);
+    free(hist[i].marks);
     memmove(hist + i, hist + i + 1, (size_t)(nhist - i - 1) * sizeof *hist);
     nhist--;
 }
 
 static void history_load(void)
 {
-    char p[PATH_MAX], l[PATH_MAX + 40];
+    char p[PATH_MAX], l[PATH_MAX + 1300];
     FILE *f = cfg.history && state_path(p, sizeof p, "recent", false) ? fopen(p, "re") : NULL;
     if (!f)
         return;
@@ -2730,8 +2821,14 @@ static void history_load(void)
     while (nhist < HISTORY && fgets(l, sizeof l, f)) {
         int line, x, at = 0;
         l[strcspn(l, "\n")] = 0;
-        if (sscanf(l, "%d %d %n", &line, &x, &at) < 2 || l[at] != '/')
+        if (sscanf(l, "%d %d%n", &line, &x, &at) < 2)
             continue;
+        size_t k = strspn(l + at, ",0123456789");
+        if (l[at + (int)k] != ' ' || l[at + (int)k + 1] != '/')
+            continue;
+        l[at + (int)k] = 0;
+        hist[nhist].marks = xstrdup(l + at);
+        at += (int)k + 1;
         hist[nhist].line = line;
         hist[nhist].x = x;
         hist[nhist++].path = xstrdup(l + at);
@@ -2747,12 +2844,18 @@ static int history_find(const Buf *b)
     return -1;
 }
 
-/* Puts the file and the place of the cursor first in the list. */
+/* a file that is worth remembering */
+static bool memorable(const Buf *b)
+{
+    return cfg.history && b->exists && b->abs && !strchr(b->abs, '\n') && !strstr(b->abs, "/.git/") &&
+           strncmp(b->abs, "/proc/", 6) && strncmp(b->abs, "/dev/", 5);
+}
+
+/* Puts the file, the place of the cursor and the bookmarks first in the list. */
 static void history_note(const Buf *b)
 {
-    char p[PATH_MAX], t[PATH_MAX + 8];
-    if (!cfg.history || !b->exists || !b->abs || strchr(b->abs, '\n') || strstr(b->abs, "/.git/") ||
-        !strncmp(b->abs, "/proc/", 6) || !strncmp(b->abs, "/dev/", 5))
+    char p[PATH_MAX], t[PATH_MAX + 8], m[1200] = "";
+    if (!memorable(b))
         return;
     history_load(); /* another dcedit may have changed it */
     int i = history_find(b);
@@ -2765,6 +2868,9 @@ static void history_note(const Buf *b)
     hist[0].line = b->c.y;
     hist[0].x = b->c.x;
     hist[0].path = xstrdup(b->abs);
+    for (int k = 0, at = 0; k < b->nbm && k < 100; k++)
+        at += snprintf(m + at, sizeof m - (size_t)at, ",%d", b->bm[k]);
+    hist[0].marks = xstrdup(m);
     if (!state_path(p, sizeof p, "recent", true))
         return;
     snprintf(t, sizeof t, "%s.%d", p, (int)getpid());
@@ -2773,7 +2879,7 @@ static void history_note(const Buf *b)
     if (!f)
         return;
     for (i = 0; i < nhist; i++)
-        fprintf(f, "%d %d %s\n", hist[i].line, hist[i].x, hist[i].path);
+        fprintf(f, "%d %d%s %s\n", hist[i].line, hist[i].x, hist[i].marks, hist[i].path);
     if (fclose(f) != 0 || rename(t, p) != 0)
         unlink(t);
 }
@@ -2821,10 +2927,18 @@ static bool buf_adopt(Buf *b, const Buf *n)
     size_t len;
     char *t = get_range(n, s, f, &len);
     View v = view_get(b);
+    int from = mark_find(b, pre), kept = mark_find(b, b->n - suf) - from; /* marks of lines that are replaced */
+    int *old = kept ? memcpy(xmalloc((size_t)kept * sizeof *old), b->bm + from, (size_t)kept * sizeof *old) : NULL;
     group_begin(b);
     ed_delete(b, s, e, JOIN_NONE);
     Pos end = ed_insert(b, s, t, len, JOIN_NONE);
     group_end(b);
+    for (int i; kept && (i = mark_find(b, pre)) < b->nbm && b->bm[i] < n->n - suf;)
+        mark_set(b, b->bm[i], false);
+    for (int i = 0; i < kept; i++)
+        if (old[i] < n->n - suf)
+            mark_set(b, old[i], true);
+    free(old);
     free(t);
     int keep = v.c.y; /* a line that was replaced keeps its number */
     bool inside = pos_cmp(v.c, s) > 0 && pos_cmp(v.c, e) < 0;
@@ -3229,7 +3343,18 @@ static Pos screen_pos(const Buf *b, int mx, int my)
     return (Pos){r.y, e >= 0 && x >= e ? prev_char(l->s, e) : x};
 }
 
-static bool has_sel(const Buf *b) { return b->sel && pos_cmp(b->an, b->c) != 0; }
+static bool col_on(const Buf *b) { return b->sel && b->col; }
+static bool has_sel(const Buf *b) { return b->sel && !b->col && pos_cmp(b->an, b->c) != 0; }
+
+/* the columns of line y that are in the block */
+static bool col_row(const Buf *b, int y, int *c0, int *c1)
+{
+    if (!col_on(b) || y < imin(b->an.y, b->c.y) || y > imax(b->an.y, b->c.y))
+        return false;
+    *c0 = imin(b->ca, b->cc);
+    *c1 = imax(b->ca, b->cc);
+    return true;
+}
 
 static void sel_range(const Buf *b, Pos *s, Pos *e)
 {
@@ -3263,7 +3388,7 @@ static void scroll_to_cursor(Buf *b)
         b->topx = t.x;
     }
     if (!cfg.wrap) {
-        int v = x_to_col(ln(b, b->c.y), b->c.x);
+        int v = col_on(b) ? b->cc : x_to_col(ln(b, b->c.y), b->c.x);
         if (v < b->left)
             b->left = v < w ? 0 : v - w / 3;
         else if (v >= b->left + w)
@@ -3362,8 +3487,15 @@ static void draw_row(const Buf *b, int y, int x, int e, bool last, int row, bool
         if (show_matches)
             line_matches(l);
     }
-    int s0 = -1, s1 = -1;
-    if (has_sel(b)) {
+    int trail = cfg.blanks ? n : 0; /* where the blanks at the end of the line start */
+    while (trail > 0 && (l->s[trail - 1] == ' ' || l->s[trail - 1] == '\t'))
+        trail--;
+    int s0 = -1, s1 = -1, c0 = 0, c1 = 0;
+    bool block = col_row(b, y, &c0, &c1);
+    if (block) {
+        s0 = row_x(l, 0, n, c0);
+        s1 = row_x(l, 0, n, c1);
+    } else if (has_sel(b)) {
         Pos s, t;
         sel_range(b, &s, &t);
         if (y >= s.y && y <= t.y) {
@@ -3392,13 +3524,25 @@ static void draw_row(const Buf *b, int y, int x, int e, bool last, int row, bool
         } else if (c == '\t' || v < b->left || v2 > b->left + w) {
             for (int k = imax(v, b->left); k < imin(v2, b->left + w); k++)
                 put(x0 + k - b->left, row, ' ', a);
+            if (cfg.blanks && c == '\t' && v >= b->left)
+                put(x0 + v - b->left, row, glyph(0x2192, '>'), a == special ? a : i >= trail ? A_CTRL : A_NUM);
+        } else if (cfg.blanks && ((c == ' ' && i >= trail) || c == 0xa0)) { /* 0xa0: no-break space */
+            put(x0 + v - b->left, row, c == ' ' ? glyph(0xb7, '.') : glyph(0x2423, '_'), a == special ? a : A_CTRL);
         } else {
             put_char(x0 + v - b->left, row, c, a, special);
         }
         v = v2;
         i += l1;
     }
-    if (last && s1 == INT_MAX && v >= b->left && v < b->left + w) /* the line break is selected too */
+    if (block) { /* the part past the end of the line, and the cursor in each line */
+        if (c0 == c1 && y != b->c.y) {
+            int k = x0 + c0 - b->left;
+            if (c0 >= b->left && c0 < b->left + w)
+                back[row * W + k].at = A_SEL;
+        }
+        for (int k = imax(imax(v, c0), b->left); k < imin(c1, b->left + w); k++)
+            put(x0 + k - b->left, row, ' ', A_SEL);
+    } else if (last && s1 == INT_MAX && v >= b->left && v < b->left + w) /* the line break is selected too */
         put(x0 + v - b->left, row, ' ', A_SEL);
 }
 
@@ -3409,12 +3553,12 @@ static void draw_status(const Buf *b, const char *hint)
     int at = message[0] && message_bad && !hint ? A_ERR : A_STATUS;
     fill(0, H - 1, W, 1, ' ', at);
     char r[128];
-    const Line *l = ln(b, b->c.y);
+    int col = col_on(b) ? b->cc : x_to_col(ln(b, b->c.y), b->c.x);
     snprintf(r, sizeof r, "%s%s%s  %s  Line:%d  Col:%d ", b->latin1 ? "Latin-1  " : "", b->crlf ? "CRLF  " : "",
-             recording ? "REC" : b->mark ? "MARK" : b->tail ? "FOLLOW" : "", overwrite ? "OVR" : "INS", b->c.y + 1, x_to_col(l, b->c.x) + 1);
+             recording ? "REC" : col_on(b) ? "COLUMN" : b->mark ? "MARK" : b->tail ? "FOLLOW" : "", overwrite ? "OVR" : "INS", b->c.y + 1, col + 1);
     int rw = (int)strlen(r), max = W - rw - 3;
     if (max < 24) {
-        snprintf(r, sizeof r, "%d:%d ", b->c.y + 1, x_to_col(l, b->c.x) + 1);
+        snprintf(r, sizeof r, "%d:%d ", b->c.y + 1, col + 1);
         rw = (int)strlen(r);
         max = W - rw - 3;
     }
@@ -3499,6 +3643,8 @@ static void draw_window(Buf *b, bool act)
         int e = row_end(b, l, r.x), m = cfg.marks && b->nhunk ? line_mark(b, r.y) : 0;
         if (m && (m != '-' || !r.x))
             put(0, y0 + k, (uint32_t)m, m == '+' ? A_MADD : m == '-' ? A_MDEL : A_MCHG);
+        if (!r.x && b->nbm && mark_at(b, r.y)) /* the color still tells if the line has changed */
+            put(0, y0 + k, glyph(0x25a0, 'o'), !m ? A_TITLE : m == '+' ? A_MADD : m == '-' ? A_MDEL : A_MCHG);
         if (g && !r.x) {
             snprintf(t, sizeof t, "%*d", (g - 1) & 15, r.y + 1);
             put_str(1, y0 + k, t, A_NUM, g);
@@ -3517,7 +3663,7 @@ static void draw_window(Buf *b, bool act)
         put(W - 1, y0 + 1 + thumb_pos(h - 2, b->top, cfg.wrap ? b->n - 1 : b->n - h), glyph(0x2588, '#'), A_THUMB);
     }
     if (act) {
-        int cx = row_col(ln(b, c.y), c.x, b->c.x) - b->left;
+        int cx = (col_on(b) ? b->cc : row_col(ln(b, c.y), c.x, b->c.x)) - b->left;
         if (cfg.wrap)
             cx = imin(cx, w - 1);
         curx = -1;
@@ -3653,6 +3799,7 @@ static void field_erase(Field *f, int a, int b)
 }
 
 static Str clip; /* the editor's own clipboard */
+static int clip_cols; /* the width of a block that was copied, 0: ordinary text */
 
 /* returns true if the key was used */
 static bool field_key(Field *f, const Ev *e)
@@ -4170,6 +4317,16 @@ static bool  opt_case, opt_word, opt_regex;
 static void fold(char *o, const char *s, int n)
 {
     for (int i = 0; i < n;) {
+        uint64_t v[4];
+        if (n - i >= 32 && (memcpy(v, s + i, 32), !((v[0] | v[1] | v[2] | v[3]) & 0x8080808080808080ull))) {
+            for (int k = 0; k < 32; k++) { /* the compiler makes this fast */
+                unsigned char a = ((unsigned char *)v)[k];
+                ((unsigned char *)v)[k] = (unsigned char)(a + ((unsigned char)(a - 'A') < 26 ? 32 : 0));
+            }
+            memcpy(o + i, v, 32);
+            i += 32;
+            continue;
+        }
         unsigned char c = (unsigned char)s[i];
         if (c < 0x80) {
             o[i++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
@@ -4462,7 +4619,8 @@ enum {
     C_UNDO, C_REDO, C_CUT, C_COPY, C_PASTE, C_DELETE, C_SELALL, C_MARK, C_DELLINE, C_DUPLINE, C_LINEUP, C_LINEDOWN, C_COMMENT,
     C_FIND, C_NEXT, C_PREV, C_REPLACE, C_GOTO, C_BRACKET,
     C_RELOAD, C_NUMBERS, C_SYNTAX, C_WRAP, C_SPLIT, C_OTHER, C_TAIL, C_NEXTFILE,
-    C_MARKS, C_RECORD, C_PLAY, C_PLAYN, C_CHANGES, C_NEXTCHG, C_PREVCHG, C_FILE,
+    C_PALETTE, C_FILTER, C_FOLDER, C_RESULTS, C_SETMARK, C_NEXTMARK, C_PREVMARK, C_NOMARKS, C_COLUMN, C_TRIM, C_BLANKS,
+    C_LAST, C_SESSION, C_MARKS, C_RECORD, C_PLAY, C_PLAYN, C_CHANGES, C_NEXTCHG, C_PREVCHG, C_FILE,
     C_RECENT = C_FILE + MAXBUF, C_BLUE = C_RECENT + HISTORY, C_DARK, C_LIGHT, C_GREEN, C_AMBER, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
 };
 
@@ -4475,7 +4633,7 @@ static void moved_cursor(Buf *b)
     b->joinkind = JOIN_NONE;
 }
 
-static void clear_sel(Buf *b) { b->sel = b->mark = false; }
+static void clear_sel(Buf *b) { b->sel = b->mark = b->col = false; }
 
 static void edited(Buf *b)
 {
@@ -4485,8 +4643,19 @@ static void edited(Buf *b)
     clear_sel(b);
 }
 
+static void col_delete(Buf *b, int from, int to);
+static void col_insert(Buf *b, const char *s, size_t n, bool each);
+static void col_copy(const Buf *b);
+static void paste_text(Buf *b, const char *s, size_t n, int cols);
+
 static bool delete_sel(Buf *b)
 {
+    if (col_on(b)) {
+        if (b->ca == b->cc)
+            return false;
+        col_delete(b, imin(b->ca, b->cc), imax(b->ca, b->cc));
+        return true;
+    }
     if (!has_sel(b))
         return false;
     Pos s, e;
@@ -4530,7 +4699,7 @@ static void insert_paste(Buf *b, const Str *p)
         i += (size_t)l;
     }
     if (t.n)
-        insert_text(b, t.s, t.n, JOIN_NONE);
+        paste_text(b, t.s, t.n, 0);
     free(t.s);
 }
 
@@ -4569,17 +4738,22 @@ static void osc52(const char *s, size_t n)
 
 static bool copy_sel(Buf *b)
 {
-    if (!has_sel(b)) {
+    if (!has_sel(b) && !(col_on(b) && b->ca != b->cc)) {
         say(false, "Nothing is selected. Use Shift and arrow keys, or F8.");
         return false;
     }
-    Pos s, e;
-    size_t n;
-    sel_range(b, &s, &e);
-    char *t = get_range(b, s, e, &n);
     clip.n = 0;
-    str_add(&clip, t, n);
-    free(t);
+    clip_cols = 0;
+    if (col_on(b)) {
+        col_copy(b);
+    } else {
+        Pos s, e;
+        size_t n;
+        sel_range(b, &s, &e);
+        char *t = get_range(b, s, e, &n);
+        str_add(&clip, t, n);
+        free(t);
+    }
     osc52(clip.s, clip.n);
     b->mark = false;
     return true;
@@ -4676,6 +4850,11 @@ static void indent_key(Buf *b, bool back_out)
     char pad[17];
     int unit = b->spaces ? clamp(b->step, 1, 16) : 1;
     memset(pad, b->spaces ? ' ' : '\t', sizeof pad);
+    if (col_on(b)) {
+        if (!back_out)
+            col_insert(b, pad, (size_t)(b->spaces ? unit - imin(b->ca, b->cc) % unit : 1), false);
+        return;
+    }
     bool multi = has_sel(b) && b->an.y != b->c.y;
     if (!multi && !back_out) {
         if (b->spaces)
@@ -4716,8 +4895,218 @@ static void indent_key(Buf *b, bool back_out)
     b->follow = true;
 }
 
+/* Columns.  A block is the text between two columns on several lines; the
+ * columns count cells of the screen from the start of the line, so they may be
+ * past its end.  With both columns the same it is a cursor on every line.  A
+ * tab or a wide letter belongs to the block if the block covers its start. */
+#define COL_MAX 10000
+
+static void col_place(Buf *b, int y0, int a, int y1, int c)
+{
+    int y[] = {y0, y1}, v[] = {a, c};
+    Pos *p[] = {&b->an, &b->c};
+    for (int i = 0; i < 2; i++) {
+        const Line *l = ln(b, y[i]);
+        *p[i] = (Pos){y[i], row_x(l, 0, (int)l->len, v[i])};
+    }
+    b->ca = a;
+    b->cc = c;
+    b->sel = b->col = true;
+    b->want = -1;
+    b->follow = true;
+}
+
+/* Typing in a block one letter after another is one step of undo. */
+static void col_begin(Buf *b)
+{
+    if (b->joinkind == JOIN_COLUMN && !b->gdepth && b->nop && b->upos == b->nop && b->saved != b->upos &&
+        b->op[b->nop - 1].grp == b->grp)
+        b->grp--;
+    group_begin(b);
+}
+
+static void col_delete(Buf *b, int from, int to)
+{
+    int y0 = b->an.y, y1 = b->c.y;
+    col_begin(b);
+    for (int y = imin(y0, y1); y <= imax(y0, y1); y++) {
+        const Line *l = ln(b, y);
+        int n = (int)l->len;
+        ed_delete(b, (Pos){y, row_x(l, 0, n, from)}, (Pos){y, row_x(l, 0, n, to)}, JOIN_NONE);
+    }
+    group_end(b);
+    edited(b);
+    b->joinkind = JOIN_COLUMN;
+    col_place(b, y0, from, y1, from);
+}
+
+static int text_width(const char *s, size_t n, int from)
+{
+    int v = from;
+    for (size_t i = 0; i < n;) {
+        uint32_t c;
+        i += (size_t)dec(s + i, (int)(n - i), &c);
+        v = advance(c, v);
+    }
+    return v - from;
+}
+
+/* Replaces the block on every line with s, or its first line with the first
+ * line of s and so on.  Short lines are filled with spaces. */
+static void col_insert(Buf *b, const char *s, size_t n, bool each)
+{
+    int y0 = b->an.y, y1 = b->c.y, c0 = imin(b->ca, b->cc), c1 = imax(b->ca, b->cc), w = 0;
+    for (size_t i = 0, k; i <= n; i += k + 1) {
+        const char *q = each && i < n ? memchr(s + i, '\n', n - i) : NULL;
+        k = q ? (size_t)(q - s) - i : n - i;
+        w = imax(w, text_width(s + i, k, c0));
+    }
+    col_begin(b);
+    for (int y = imin(y0, y1); y <= imax(y0, y1); y++) {
+        const char *q = each ? memchr(s, '\n', n) : NULL;
+        size_t k = q ? (size_t)(q - s) : n;
+        const Line *l = ln(b, y);
+        int x = row_x(l, 0, (int)l->len, c0);
+        ed_delete(b, (Pos){y, x}, (Pos){y, row_x(l, 0, (int)l->len, c1)}, JOIN_NONE);
+        Str t = {0};
+        bool end = x == (int)l->len;
+        for (int v = end ? x_to_col(l, x) : c0; v < c0 && k; v++)
+            str_add(&t, " ", 1);
+        str_add(&t, s, k);
+        for (int v = text_width(s, k, c0); v < w && !end; v++)
+            str_add(&t, " ", 1);
+        ed_insert(b, (Pos){y, x}, t.s, t.n, JOIN_NONE);
+        free(t.s);
+        n -= q ? k + 1 : 0;
+        s = q ? q + 1 : s;
+    }
+    group_end(b);
+    edited(b);
+    b->joinkind = each ? JOIN_NONE : JOIN_COLUMN;
+    col_place(b, y0, c0 + w, y1, c0 + w);
+}
+
+static void col_copy(const Buf *b)
+{
+    int y0 = imin(b->an.y, b->c.y), y1 = imax(b->an.y, b->c.y), c0 = 0, c1 = 0;
+    for (int y = y0; y <= y1 && col_row(b, y, &c0, &c1); y++) {
+        const Line *l = ln(b, y);
+        int x = row_x(l, 0, (int)l->len, c0), e = row_x(l, 0, (int)l->len, c1);
+        if (y > y0)
+            str_add(&clip, "\n", 1);
+        if (e > x)
+            str_add(&clip, l->s + x, (size_t)(e - x));
+    }
+    clip_cols = c1 - c0;
+}
+
+/* Pastes text, and a block as a block; cols: the width of the block or 0. */
+static void paste_text(Buf *b, const char *s, size_t n, int cols)
+{
+    int lines = 1, rows = abs(b->an.y - b->c.y) + 1;
+    for (size_t i = 0; i < n; i++)
+        lines += s[i] == '\n';
+    if (col_on(b)) {
+        bool last = !cols && lines == rows + 1 && s[n - 1] == '\n'; /* whole lines were copied */
+        if (lines == 1 || lines - last == rows) {
+            col_insert(b, s, n - last, lines > 1);
+            return;
+        }
+    }
+    if (!cols && !col_on(b)) {
+        insert_text(b, s, n, JOIN_NONE);
+        return;
+    }
+    group_begin(b);
+    delete_sel(b);
+    int y = b->c.y, col = x_to_col(ln(b, y), b->c.x);
+    if (col_on(b)) {
+        y = imin(b->an.y, y);
+        col = b->cc;
+        set_pos(b, y, row_x(ln(b, y), 0, (int)ln(b, y)->len, col));
+        clear_sel(b);
+    }
+    if (cols) {
+        int tail = b->n > 1 && !ln(b, b->n - 1)->len; /* the last line break stays last */
+        while (y + lines > b->n - tail)
+            ed_insert(b, (Pos){b->n - 1, (int)ln(b, b->n - 1)->len}, "\n", 1, JOIN_NONE);
+        col_place(b, y + lines - 1, col, y, col);
+        col_insert(b, s, n, true);
+        clear_sel(b);
+    } else {
+        insert_text(b, s, n, JOIN_NONE);
+    }
+    group_end(b);
+}
+
+/* Starts a block at the cursor, or makes one of the selected text. */
+static bool col_start(Buf *b)
+{
+    if (cfg.wrap) {
+        say(true, "Columns cannot be used with word wrap. Alt+Z turns it off.");
+        return false;
+    }
+    if (!has_sel(b))
+        b->an = b->c;
+    col_place(b, b->an.y, x_to_col(ln(b, b->an.y), b->an.x), b->c.y, x_to_col(ln(b, b->c.y), b->c.x));
+    return true;
+}
+
+static void col_move(Buf *b, const Ev *e)
+{
+    int y = b->c.y, v = b->cc, page = imax(text_h() - 1, 1);
+    const Line *l = ln(b, y);
+    int n = (int)l->len, x = row_x(l, 0, n, v), end = x_to_col(l, n);
+    switch (e->key) {
+    case K_UP: y--; break;
+    case K_DOWN: y++; break;
+    case K_PGUP: scroll_rows(b, -page); y -= page; break;
+    case K_PGDN: scroll_rows(b, page); y += page; break;
+    case K_RIGHT: v = v < end ? x_to_col(l, next_char(l->s, n, x)) : v + 1; break;
+    case K_LEFT: v = v > end ? v - 1 : x_to_col(l, x) < v ? x_to_col(l, x) : x ? x_to_col(l, prev_char(l->s, x)) : 0; break;
+    case K_HOME:
+        if (e->mod & CTRL)
+            y = 0;
+        else
+            v = 0;
+        break;
+    case K_END: /* the end of the longest line of the block */
+        if (e->mod & CTRL) {
+            y = b->n - 1;
+            break;
+        }
+        v = 0;
+        for (int i = imin(b->an.y, y); i <= imax(b->an.y, y); i++)
+            v = imax(v, x_to_col(ln(b, i), (int)ln(b, i)->len));
+        break;
+    default: break;
+    }
+    y = clamp(y, 0, b->n - 1);
+    v = clamp(v, 0, COL_MAX);
+    macro_fail = macro_fail || (macro_many && y == b->c.y && v == b->cc);
+    col_place(b, b->an.y, b->ca, y, v);
+    b->joinkind = JOIN_NONE;
+}
+
+static void col_erase(Buf *b, bool backspace)
+{
+    if (delete_sel(b))
+        return;
+    int v = b->cc;
+    const Line *l = ln(b, b->c.y);
+    int n = (int)l->len, x = row_x(l, 0, n, v), end = x_to_col(l, n);
+    if (!backspace)
+        col_delete(b, v, v < end ? imax(x_to_col(l, next_char(l->s, n, x)), v + 1) : v + 1);
+    else if (v)
+        col_delete(b, v <= end && x ? x_to_col(l, prev_char(l->s, x)) : v - 1, v);
+}
+
 static void delete_key(Buf *b, bool backspace, bool word)
 {
+    if (col_on(b)) {
+        col_erase(b, backspace);
+        return;
+    }
     if (delete_sel(b)) {
         b->joinkind = JOIN_NONE;
         return;
@@ -4764,6 +5153,11 @@ static void duplicate_line(Buf *b)
 static void sel_lines(const Buf *b, int *first, int *last)
 {
     Pos s = b->c, e = b->c;
+    if (col_on(b)) {
+        *first = imin(s.y, b->an.y);
+        *last = imax(s.y, b->an.y);
+        return;
+    }
     if (has_sel(b))
         sel_range(b, &s, &e);
     *first = s.y;
@@ -4784,6 +5178,7 @@ static void move_lines(Buf *b, int d)
     t[0] = t[n + 1] = '\n';
     if (n)
         memcpy(t + 1, l->s, n);
+    bool mark = mark_at(b, d < 0 ? s - 1 : e + 1);
     group_begin(b);
     if (d < 0) {
         ed_insert(b, (Pos){e, (int)ln(b, e)->len}, t, n + 1, JOIN_NONE);
@@ -4794,6 +5189,7 @@ static void move_lines(Buf *b, int d)
     }
     group_end(b);
     free(t);
+    mark_set(b, d < 0 ? e : s, mark);
     Pos *p[] = {&b->c, &b->an};
     for (int i = 0; i < 2; i++) {
         p[i]->y += d;
@@ -4902,6 +5298,8 @@ static void toggle_comment(Buf *b)
         comment_delete(b, y, k, w);
     }
     group_end(b);
+    if (col_on(b))
+        clear_sel(b);
     b->want = -1;
     b->follow = true;
     show_matches = false;
@@ -4912,7 +5310,7 @@ static void select_match(Buf *b, Pos p, int len)
     b->an = p;
     b->c = (Pos){p.y, p.x + len};
     b->sel = true;
-    b->mark = false;
+    b->mark = b->col = false;
     moved_cursor(b);
 }
 
@@ -5496,12 +5894,111 @@ static bool open_path(const char *path, int line)
             b->c.x--;
         b->top = imax(b->c.y - text_h() / 2, 0);
     }
+    for (char *m = i >= 0 ? hist[i].marks : NULL; m && *m == ',';) {
+        long y = strtol(m + 1, &m, 10);
+        if (y >= 0 && y < b->n)
+            mark_set(b, (int)y, true);
+    }
     history_note(b);
     if (!b->exists)
         say(false, "New file");
     if (tty_active)
         backup_offer(b);
     return true;
+}
+
+/* The session: the open files and windows, for the next time.
+ *   file LINE BYTE TOP PATH
+ *   view CURRENT SPLIT ACTIVE ROWS OTHER LINE BYTE TOP      the two windows */
+static void session_save(void)
+{
+    char p[PATH_MAX], t[PATH_MAX + 8];
+    int count = 0, now = 0, second = 0;
+    for (int i = 0; i < nbuf; i++)
+        count += memorable(bufs[i]);
+    if (!count || !state_path(p, sizeof p, "session", true))
+        return;
+    snprintf(t, sizeof t, "%s.%d", p, (int)getpid());
+    int fd = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f)
+        return;
+    fputs("dcedit-session 1\n", f);
+    count = 0;
+    for (int i = 0; i < nbuf; i++) {
+        const Buf *b = bufs[i];
+        if (!memorable(b))
+            continue;
+        now = i == curbuf ? count : now;
+        second = b == other_buf ? count : second;
+        fprintf(f, "file %d %d %d %s\n", b->c.y, b->c.x, b->top, b->abs);
+        count++;
+    }
+    bool two = split && memorable(other_buf) && memorable(cur());
+    fprintf(f, "view %d %d %d %d %d %d %d %d\n", now, two, active, split_rows, second, other.c.y, other.c.x, other.top);
+    if (fclose(f) != 0 || rename(t, p) != 0)
+        unlink(t);
+}
+
+static bool session_exists(void)
+{
+    char p[PATH_MAX];
+    return state_path(p, sizeof p, "session", false) && access(p, R_OK) == 0;
+}
+
+static void session_open(void)
+{
+    char p[PATH_MAX], l[PATH_MAX + 60];
+    int found[MAXBUF], n = 0, count = 0, missing = 0, v[8];
+    FILE *f = state_path(p, sizeof p, "session", false) ? fopen(p, "re") : NULL;
+    if (!f || !fgets(l, sizeof l, f) || strcmp(l, "dcedit-session 1\n")) {
+        say(false, "There is no earlier session.");
+        if (f)
+            fclose(f);
+        return;
+    }
+    while (fgets(l, sizeof l, f)) {
+        int at = 0;
+        struct stat st;
+        l[strcspn(l, "\n")] = 0;
+        if (sscanf(l, "file %d %d %d %n", &v[0], &v[1], &v[2], &at) == 3 && l[at] == '/' && n < MAXBUF) {
+            found[n] = 0;
+            if (stat(l + at, &st) != 0) {
+                missing++;
+            } else if (open_path(l + at, 0)) {
+                Buf *b = cur();
+                set_pos(b, v[0], v[1]);
+                clear_sel(b);
+                b->top = clamp(v[2], 0, b->n - 1);
+                b->topx = 0;
+                found[n] = b->id;
+                count++;
+            }
+            n++;
+        } else if (sscanf(l, "view %d %d %d %d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8) {
+            int now = -1, second = -1;
+            for (int i = 0; i < nbuf; i++) {
+                now = v[0] >= 0 && v[0] < n && bufs[i]->id == found[v[0]] ? i : now;
+                second = v[4] >= 0 && v[4] < n && bufs[i]->id == found[v[4]] ? i : second;
+            }
+            if (now >= 0)
+                set_cur(now);
+            if (v[1] && !split && now >= 0 && second >= 0) {
+                Pos c = {clamp(v[5], 0, bufs[second]->n - 1), 0};
+                c.x = clamp(v[6], 0, (int)ln(bufs[second], c.y)->len);
+                split = true;
+                active = geo = v[2] == 1;
+                split_rows = clamp(v[3], 0, 1000);
+                other_buf = bufs[second];
+                other = (View){.c = c, .an = c, .want = -1, .follow = true, .top = imax(v[7], 0)};
+            }
+        }
+    }
+    fclose(f);
+    if (missing)
+        say(true, "%d file%s opened again; %d no longer exist%s.", count, count == 1 ? "" : "s", missing, missing == 1 ? "s" : "");
+    else
+        say(false, "%d file%s opened again.", count, count == 1 ? "" : "s");
 }
 
 static void cmd_close(void)
@@ -5649,10 +6146,14 @@ static void hunk_title(char *o, size_t cap, Hunk h)
         snprintf(o, cap, "Lines %d-%d %s", h.b + 1, h.b + h.bn, what);
 }
 
-static void put_line(int x, int y, int w, int left, const Line *l, int at)
+/* A line in a list; bytes from..to of hit[] are drawn as matches. */
+static void put_line(int x, int y, int w, int left, const Line *l, int color, const int (*hit)[2], int nhit)
 {
-    for (int i = 0, v = 0; i < (int)l->len && v < left + w;) {
+    for (int i = 0, v = 0, m = 0; i < (int)l->len && v < left + w;) {
         uint32_t c;
+        while (m < nhit && hit[m][1] <= i)
+            m++;
+        int at = m < nhit && hit[m][0] <= i ? A_MATCH : color;
         i += dec(l->s + i, (int)l->len - i, &c);
         int v2 = advance(c, v);
         if (v2 > v && (c == '\t' || v < left || v2 > left + w)) {
@@ -5663,6 +6164,55 @@ static void put_line(int x, int y, int w, int left, const Line *l, int at)
         }
         v = v2;
     }
+}
+
+/* Lists that fill the screen: changes, filtered lines and results of a folder. */
+static void view_frame(const char *title, int y, int rows, int sel, int n)
+{
+    draw_box(0, 1, W, H - 2, A_BORDER, NULL);
+    int tw = imin(str_width(title), W - 8);
+    if (tw > 0) {
+        put((W - tw) / 2 - 1, 1, ' ', A_TITLE);
+        put((W - tw) / 2 + tw, 1, ' ', A_TITLE);
+        put_path((W - tw) / 2, 1, title, A_TITLE, tw);
+    }
+    if (n > rows && rows > 1)
+        put(W - 1, y + thumb_pos(rows, sel, n - 1), glyph(0x2588, '#'), A_THUMB);
+}
+
+/* Keys and mouse of a list whose rows start at y; *go: a row was chosen. */
+static bool list_key(const Ev *e, int y, int rows, int n, int *sel, int *top, bool *go)
+{
+    int s = imax(*sel, 0), t = *top;
+    bool ctrl = e->mod & CTRL;
+    *go = false;
+    if (e->key == K_MOUSE) {
+        if (e->m == M_WHEELUP || e->m == M_WHEELDOWN)
+            s = t = clamp(t + (e->m == M_WHEELUP ? -3 : 3), 0, n - 1);
+        else if (e->m == M_DOWN && e->my >= y && e->my < y + rows && t + e->my - y < n) {
+            s = t + e->my - y;
+            *go = e->clicks == 2;
+        } else
+            return false;
+    } else if (e->key == K_UP)
+        s--;
+    else if (e->key == K_DOWN)
+        s++;
+    else if (e->key == K_PGUP)
+        s -= rows, t -= rows;
+    else if (e->key == K_PGDN)
+        s += rows, t += rows;
+    else if (e->key == K_HOME && ctrl)
+        s = 0;
+    else if (e->key == K_END && ctrl)
+        s = n - 1;
+    else if (e->key == K_ENTER)
+        *go = n > 0;
+    else
+        return false;
+    *sel = clamp(s, 0, n - 1);
+    *top = t;
+    return true;
 }
 
 /* Shows how the text differs from the file on the disk. */
@@ -5717,13 +6267,7 @@ static void cmd_changes(void)
                 add += h[i].bn, del += h[i].an;
             snprintf(t, sizeof t, "Changes in %s: +%d -%d", base_name(b->path), add, del);
             draw_all(-1, "Enter=Go there  R=Restore the old text  Tab=Next change  Esc=Close");
-            draw_box(0, 1, W, H - 2, A_BORDER, NULL);
-            int tw = imin(str_width(t), W - 8);
-            if (tw > 0) {
-                put((W - tw) / 2 - 1, 1, ' ', A_TITLE);
-                put((W - tw) / 2 + tw, 1, ' ', A_TITLE);
-                put_path((W - tw) / 2, 1, t, A_TITLE, tw);
-            }
+            view_frame(t, 2, rows, sel, nr);
             for (int i = 0; i < rows; i++) {
                 int y = 2 + i;
                 if (top + i >= nr) {
@@ -5746,24 +6290,17 @@ static void cmd_changes(void)
                 }
                 put(8, y, (uint32_t)d->kind, at);
                 if (w > 10)
-                    put_line(10, y, w - 9, left, ln(d->kind == '-' ? o : b, d->y), at);
+                    put_line(10, y, w - 9, left, ln(d->kind == '-' ? o : b, d->y), at, NULL, 0);
             }
             curx = -1;
             screen_flush();
         }
         Ev e;
         get_event(&e);
-        bool go = e.key == K_ENTER, next = e.key == 9 || e.key == 'n', prev = e.key == K_BTAB || e.key == 'p';
+        bool go, next = e.key == 9 || e.key == 'n', prev = e.key == K_BTAB || e.key == 'p';
         if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q') || e.key == 'q')
             break;
-        if (e.key == K_MOUSE) {
-            if (e.m == M_WHEELUP || e.m == M_WHEELDOWN)
-                sel = top = clamp(top + (e.m == M_WHEELUP ? -3 : 3), 0, nr - 1);
-            else if (e.m == M_DOWN && e.my >= 2 && e.my < 2 + rows && top + e.my - 2 < nr) {
-                sel = top + e.my - 2;
-                go = e.clicks == 2;
-            }
-        }
+        list_key(&e, 2, rows, nr, &sel, &top, &go);
         if (go) {
             const DRow *d = &r[sel];
             set_pos(b, d->kind == '+' || d->kind == ' ' ? d->y : h[d->h].b, 0);
@@ -5772,10 +6309,6 @@ static void cmd_changes(void)
             break;
         }
         switch (e.key) {
-        case K_UP: sel--; break;
-        case K_DOWN: sel++; break;
-        case K_PGUP: sel -= rows, top -= rows; break;
-        case K_PGDN: sel += rows, top += rows; break;
         case K_HOME: sel = 0; break;
         case K_END: sel = nr - 1; break;
         case K_LEFT: left = imax(left - 8, 0); break;
@@ -5805,6 +6338,611 @@ static void cmd_changes(void)
     free(h);
     free(r);
     buf_free(o);
+}
+
+/* the column that a match at byte x of a long line needs at the left edge */
+static int match_left(const Line *l, int x, int w)
+{
+    int v = x_to_col(l, x);
+    return v > w - 12 ? v - w / 3 : 0;
+}
+
+/* a row of check boxes; at[] gets their places */
+static void put_checks(int x, int y, const char *const *label, bool *const *on, int n, int *at)
+{
+    for (int i = 0; i < n; i++) {
+        at[i] = x;
+        x += put_str(x, y, *on[i] ? "[x] " : "[ ] ", A_BORDER, 4);
+        x += put_hot(x, y, label[i], A_BORDER, A_CTRL) + 2;
+    }
+    at[n] = x;
+}
+
+/* Shows only the lines that match, while the text is typed.  When the file is
+ * followed, new lines appear here too. */
+static bool opt_not;
+
+static bool line_wanted(const Buf *b, int y, bool ready)
+{
+    const Line *l = ln(b, y);
+    int len;
+    if (y && y == b->n - 1 && !l->len) /* there is no line after the last line break */
+        return false;
+    if (!f_find.n)
+        return true;
+    if (!ready)
+        return false;
+    bool is = l->len && (opt_regex || (int)l->len >= nneedle) && next_match(line_text(l), (int)l->len, 0, &len, NULL) >= 0;
+    return is != opt_not;
+}
+
+static void cmd_filter(void)
+{
+    static const char *const LABEL[] = {"&Match case", "&Whole word", "&Regular expression", "&Lines without it"};
+    static bool *const CHECK[] = {&opt_case, &opt_word, &opt_regex, &opt_not};
+    enum { TOP = 4 };
+    Buf *b = cur();
+    int *hit = NULL, n = 0, cap = 0, at = 0, sel = -1, top = 0, home = b->c.y, box[LEN(LABEL) + 1];
+    uint32_t inner = b->inner, changes = b->changes;
+    bool stop = false, ready;
+    int lines = b->n;
+    find_default(b);
+    while (!stop) {
+        ready = search_prepare();
+        int64_t end = now_ms() + 40;
+        for (; at < b->n; at++) {
+            if ((at & 255) == 255 && now_ms() > end)
+                break;
+            if (!line_wanted(b, at, ready))
+                continue;
+            if (n == cap)
+                hit = xrealloc(hit, (size_t)(cap = cap * 2 + 256) * sizeof *hit);
+            hit[n++] = at;
+        }
+        int rows = imax(H - 2 - TOP, 1), s = sel;
+        if (s < 0) { /* nothing chosen yet: the line nearest to the cursor, or the newest one */
+            int lo = 0, hi = n;
+            while (lo < hi) {
+                int k = (lo + hi) / 2;
+                if (hit[k] < home)
+                    lo = k + 1;
+                else
+                    hi = k;
+            }
+            s = b->tail || lo == n ? n - 1 : lo;
+            top = s - rows / 2;
+        }
+        s = clamp(s, 0, n - 1);
+        top = clamp(clamp(top, s - rows + 1, s), 0, n - rows);
+        if (!input_pending()) {
+            char t[PATH_MAX + 100];
+            snprintf(t, sizeof t, "%s: %d of %d lines%s", base_name(title_of(b)), n, b->n - (b->n > 1 && !ln(b, b->n - 1)->len),
+                     at < b->n ? "..." : "");
+            draw_all(-1, f_find.n && opt_regex && !ready ? rx_error
+                                                         : "Enter=Go there  ^N=Make a new file  Esc=Close");
+            view_frame(t, TOP, rows, s, n);
+            curx = -1;
+            put_str(2, 2, "Show lines with: ", A_BORDER, W - 3);
+            if (W > 24)
+                field_draw(&f_find, 19, 2, W - 21, true);
+            put_checks(2, 3, LABEL, CHECK, LEN(LABEL), box);
+            for (int i = 0; i < rows && top + i < n; i++) {
+                int y = hit[top + i], c = top + i == s ? A_SEL : A_TEXT;
+                const Line *l = ln(b, y);
+                fill(1, TOP + i, W - 2, 1, ' ', c);
+                snprintf(t, sizeof t, "%7d", y + 1);
+                put_str(1, TOP + i, t, c == A_SEL ? c : A_NUM, W - 2);
+                nmatch = 0;
+                if (ready && !opt_not)
+                    line_matches(l);
+                if (W > 12)
+                    put_line(9, TOP + i, W - 10, nmatch ? match_left(l, match[0][0], W - 10) : 0, l, c, (const int (*)[2])match,
+                             nmatch);
+            }
+            put(W - 1, H - 2, glyph(0x2518, '+'), A_BORDER);
+            screen_flush();
+        }
+        if (at < b->n && !input_pending() && input_wait(0) != 1)
+            continue; /* go on with the search */
+        Ev e;
+        in_editor = b->tail; /* the file is watched here as well */
+        get_event(&e);
+        in_editor = false;
+        if (b->inner != inner || b->n < lines) {
+            at = n = 0;
+        } else if (b->changes != changes) { /* new lines at the end; the last one may have become longer */
+            at = imin(at, lines - 1);
+            while (n && hit[n - 1] >= at)
+                n--;
+        }
+        if (b->changes != changes) {
+            if (sel >= 0 && b->c.y == b->n - 1 && s == n - 1)
+                sel = -1;
+            inner = b->inner, changes = b->changes, lines = b->n;
+            continue;
+        }
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q'))
+            break;
+        bool go = false, fresh = false;
+        if (e.key == K_ENTER || e.key == CT('n')) {
+            if (at < b->n) { /* wait for all lines */
+                for (; at < b->n; at++)
+                    if (line_wanted(b, at, ready)) {
+                        if (n == cap)
+                            hit = xrealloc(hit, (size_t)(cap = cap * 2 + 256) * sizeof *hit);
+                        hit[n++] = at;
+                    }
+                unread_key();
+                continue;
+            }
+        }
+        if (e.key == CT('n')) {
+            if (!n || nbuf == MAXBUF)
+                continue;
+            Str t = {0};
+            for (int i = 0; i < n; i++) {
+                const Line *l = ln(b, hit[i]);
+                str_add(&t, l->s, l->len);
+                str_add(&t, "\n", 1);
+            }
+            Buf *o = buf_new();
+            o->lang = b->lang;
+            add_buf(o);
+            insert_text(o, t.s, t.n, JOIN_NONE);
+            set_pos(o, 0, 0);
+            free(t.s);
+            say(false, "The lines are in a new file.");
+            break;
+        }
+        if (e.key == K_MOUSE && e.m == M_DOWN && e.my == 3) {
+            for (int i = 0; i < LEN(LABEL); i++)
+                if (e.mx >= box[i] && e.mx < box[i + 1] - 2)
+                    *CHECK[i] = !*CHECK[i], fresh = true;
+        } else if (e.mod & ALT) {
+            for (int i = 0; i < LEN(LABEL); i++)
+                if (hot_letter(LABEL[i]) == e.key)
+                    *CHECK[i] = !*CHECK[i], fresh = true;
+        } else if (list_key(&e, TOP, rows, n, &s, &top, &go)) {
+            sel = s;
+            stop = go;
+        } else if (e.key != K_MOUSE && e.key != K_RESIZE) {
+            char old[sizeof f_find.s];
+            memcpy(old, f_find.s, (size_t)f_find.n + 1);
+            field_key(&f_find, &e);
+            fresh = strcmp(old, f_find.s) != 0;
+        }
+        if (fresh) {
+            at = n = 0;
+            sel = -1;
+        }
+        if (go) {
+            int x = 0, len;
+            const Line *l = ln(b, hit[s]);
+            clear_sel(b);
+            if (ready && !opt_not && (x = next_match(line_text(l), (int)l->len, 0, &len, NULL)) >= 0)
+                select_match(b, (Pos){hit[s], x}, len);
+            set_pos(b, hit[s], b->sel ? b->c.x : 0);
+            moved_cursor(b);
+            show_matches = ready && !opt_not;
+        }
+    }
+    free(hit);
+}
+
+/* Find in Folder.  The search goes on in short steps, so that the results can
+ * be used while it is still running. */
+typedef struct {
+    int   file, line, x, len; /* line -1: the name of the file */
+    char *s;                  /* the text around the match */
+    int   n;
+} GRow;
+
+#define MAX_ROWS 20000
+#define MAX_FILE ((off_t)256 << 20) /* larger files are skipped */
+
+static struct {
+    char   root[PATH_MAX], pat[256];
+    char **todo; /* directories */
+    int    ntodo, todocap;
+    char **queue; /* files of the present directory */
+    int    nqueue, queuecap, at;
+    char **file; /* files with matches */
+    int    nfile, filecap;
+    GRow  *row;
+    int    n, cap, hits, seen, skipped;
+    bool   full, used;
+    int    sel, top;
+    Field  find;
+    bool   match_case, word, regex;
+} gs;
+
+static void name_add(char ***a, int *n, int *cap, char *s)
+{
+    if (*n == *cap)
+        *a = xrealloc(*a, (size_t)(*cap = *cap * 2 + 64) * sizeof **a);
+    (*a)[(*n)++] = s;
+}
+
+static void folder_clear(void)
+{
+    while (gs.ntodo)
+        free(gs.todo[--gs.ntodo]);
+    while (gs.at < gs.nqueue)
+        free(gs.queue[gs.at++]);
+    while (gs.nfile)
+        free(gs.file[--gs.nfile]);
+    for (int i = 0; i < gs.n; i++)
+        free(gs.row[i].s);
+    gs.n = gs.hits = gs.seen = gs.skipped = gs.nqueue = gs.at = 0;
+    gs.full = gs.used = false;
+}
+
+static bool folder_done(void) { return gs.full || (gs.at == gs.nqueue && !gs.ntodo); }
+
+static bool name_wanted(const char *name)
+{
+    char t[sizeof gs.pat], *save = NULL;
+    bool any = false;
+    memcpy(t, gs.pat, sizeof t);
+    for (char *q = strtok_r(t, " ,;", &save); q; q = strtok_r(NULL, " ,;", &save)) {
+        if (fnmatch(q, name, 0) == 0)
+            return true;
+        any = true;
+    }
+    return !any;
+}
+
+static int name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static void folder_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) {
+        gs.skipped++;
+        return;
+    }
+    int old = gs.ntodo;
+    gs.nqueue = gs.at = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        const char *s = e->d_name;
+        struct stat st;
+        if (!strcmp(s, ".") || !strcmp(s, "..") || fstatat(dirfd(d), s, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        size_t n = strlen(dir) + strlen(s) + 2;
+        char *t = xmalloc(n);
+        snprintf(t, n, "%s%s%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", s);
+        if (S_ISDIR(st.st_mode) && strcmp(s, ".git") && strcmp(s, ".hg") && strcmp(s, ".svn") && strcmp(t, "/proc") &&
+            strcmp(t, "/sys") && strcmp(t, "/dev"))
+            name_add(&gs.todo, &gs.ntodo, &gs.todocap, t);
+        else if (S_ISREG(st.st_mode) && st.st_size && name_wanted(s))
+            name_add(&gs.queue, &gs.nqueue, &gs.queuecap, t);
+        else
+            free(t);
+    }
+    closedir(d);
+    if (gs.nqueue)
+        qsort(gs.queue, (size_t)gs.nqueue, sizeof *gs.queue, name_cmp);
+    int n = gs.ntodo - old;
+    if (n)
+        qsort(gs.todo + old, (size_t)n, sizeof *gs.todo, name_cmp);
+    for (int i = 0; i < n / 2; i++) { /* the last one is taken first */
+        char *t = gs.todo[old + i];
+        gs.todo[old + i] = gs.todo[gs.ntodo - 1 - i];
+        gs.todo[gs.ntodo - 1 - i] = t;
+    }
+}
+
+static void row_new(GRow g)
+{
+    if (gs.n == gs.cap)
+        gs.row = xrealloc(gs.row, (size_t)(gs.cap = gs.cap * 2 + 256) * sizeof *gs.row);
+    gs.row[gs.n++] = g;
+}
+
+/* A quick look at the whole file: most of them do not have the text at all. */
+static bool may_match(const char *s, size_t n)
+{
+    if (opt_regex || n > (size_t)INT_MAX / 2)
+        return true;
+    for (int i = 0; i < nneedle; i++)
+        if (needle[i] & 0x80) /* the file can be Latin-1 */
+            return true;
+    if (opt_case)
+        return memmem(s, n, needle, (size_t)nneedle) != NULL;
+    if (folded.cap <= n) {
+        folded.cap = n * 2 + 1;
+        folded.s = xrealloc(folded.s, folded.cap);
+    }
+    fold(folded.s, s, (int)n);
+    return memmem(folded.s, n, needle, (size_t)nneedle) != NULL;
+}
+
+static void folder_file(char *path)
+{
+    struct stat st;
+    char *s = NULL;
+    size_t n = 0;
+    Buf *b = NULL, *own = NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK);
+    bool ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    for (int i = 0; ok && i < nbuf; i++) /* an open file: the text in the editor */
+        if (bufs[i]->exists && bufs[i]->dev == st.st_dev && bufs[i]->ino == st.st_ino)
+            b = bufs[i];
+    if (!b && ok) {
+        ok = st.st_size <= MAX_FILE && read_all(fd, (size_t)st.st_size, &s, &n);
+        if (ok && (memchr(s, 0, n < 8192 ? n : 8192) || !may_match(s, n))) { /* not text, or nothing here */
+            free(s);
+        } else if (ok) {
+            b = own = buf_new();
+            ok = buf_fill(b, s, n, false);
+        }
+    }
+    if (fd >= 0)
+        close(fd);
+    gs.seen++;
+    gs.skipped += !ok;
+    bool first = true;
+    for (int y = 0; ok && b && y < b->n && !gs.full; y++) {
+        const Line *l = ln(b, y);
+        int len, x;
+        if (!l->len || (!opt_regex && (int)l->len < nneedle) ||
+            (x = next_match(line_text(l), (int)l->len, 0, &len, NULL)) < 0)
+            continue;
+        if (first) {
+            name_add(&gs.file, &gs.nfile, &gs.filecap, path);
+            row_new((GRow){gs.nfile - 1, -1, 0, 0, NULL, 0});
+            first = false;
+        }
+        int from = 0, to = (int)l->len;
+        if (x > 200) /* a part of a long line */
+            for (from = x - 100; (l->s[from] & 0xc0) == 0x80; from--)
+                ;
+        else
+            while (from < x && (l->s[from] == ' ' || l->s[from] == '\t'))
+                from++;
+        if (to - from > 1000)
+            for (to = from + 1000; (l->s[to] & 0xc0) == 0x80; to--)
+                ;
+        row_new((GRow){gs.nfile - 1, y, x, len, memcpy(xmalloc((size_t)(to - from)), l->s + from, (size_t)(to - from)), to - from});
+        gs.hits++;
+        gs.full = gs.n >= MAX_ROWS;
+    }
+    if (first)
+        free(path);
+    buf_free(own);
+}
+
+static void folder_step(int ms)
+{
+    int64_t end = now_ms() + ms;
+    while (!folder_done() && (ms < 0 || now_ms() < end)) {
+        if (gs.at < gs.nqueue) {
+            folder_file(gs.queue[gs.at++]);
+        } else {
+            char *d = gs.todo[--gs.ntodo];
+            folder_dir(d);
+            free(d);
+        }
+    }
+}
+
+static const char *folder_name(int i) /* without the folder that was searched */
+{
+    const char *s = gs.file[i];
+    size_t n = strlen(gs.root);
+    return !strncmp(s, gs.root, n) ? s + n + (s[n] == '/') : s;
+}
+
+static bool open_path(const char *path, int line);
+
+static void folder_results(void)
+{
+    if (!gs.used) {
+        say(false, "There are no results yet. Alt+G searches in a folder.");
+        return;
+    }
+    /* the search text of the results is the present one again, also for F3 */
+    f_find = gs.find;
+    opt_case = gs.match_case, opt_word = gs.word, opt_regex = gs.regex;
+    for (;;) {
+        search_prepare();
+        folder_step(40);
+        int rows = imax(H - 4, 1);
+        gs.sel = clamp(gs.sel, 0, gs.n - 1);
+        gs.top = clamp(clamp(gs.top, gs.sel - rows + 1, gs.sel), 0, gs.n - rows);
+        if (!input_pending()) {
+            char t[PATH_MAX * 2 + 100];
+            snprintf(t, sizeof t, "%.40s: %d line%s in %d of %d files%s", f_find.s, gs.hits, gs.hits == 1 ? "" : "s", gs.nfile,
+                     gs.seen, gs.full ? ", stopped here" : folder_done() ? "" : "...");
+            draw_all(-1, "Enter=Open  Tab=Next file  Alt+R=List again  Esc=Close");
+            view_frame(t, 2, rows, gs.sel, gs.n);
+            if (!gs.n && folder_done()) {
+                snprintf(t, sizeof t, "Nothing was found in %s", gs.root);
+                put_path(3, 3, t, A_TEXT, W - 6);
+            }
+            for (int i = 0; i < rows && gs.top + i < gs.n; i++) {
+                const GRow *g = &gs.row[gs.top + i];
+                int y = 2 + i, c = gs.top + i == gs.sel ? A_SEL : g->line < 0 ? A_TITLE : A_TEXT;
+                fill(1, y, W - 2, 1, ' ', c);
+                if (g->line < 0) {
+                    put_path(2, y, folder_name(g->file), c, W - 4);
+                    continue;
+                }
+                snprintf(t, sizeof t, "%7d", g->line + 1);
+                put_str(1, y, t, c == A_SEL ? c : A_NUM, W - 2);
+                Line l = {.s = g->s, .len = (uint32_t)g->n};
+                nmatch = 0;
+                line_matches(&l);
+                if (W > 12)
+                    put_line(9, y, W - 10, nmatch ? match_left(&l, match[0][0], W - 10) : 0, &l, c, (const int (*)[2])match, nmatch);
+            }
+            curx = -1;
+            screen_flush();
+        }
+        if (!folder_done() && !input_pending() && input_wait(0) != 1)
+            continue;
+        Ev e;
+        get_event(&e);
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q') || e.key == 'q')
+            return;
+        if (playing) /* a macro waits for all results */
+            folder_step(-1);
+        bool go = false;
+        if (e.key == K_HOME || e.key == K_END)
+            e.mod |= CTRL;
+        if (!list_key(&e, 2, rows, gs.n, &gs.sel, &gs.top, &go) && (e.key == 9 || e.key == K_BTAB)) {
+            int i = gs.sel, d = e.key == 9 ? 1 : -1;
+            do
+                i += d;
+            while (i >= 0 && i < gs.n && gs.row[i].line >= 0);
+            if (i >= 0 && i < gs.n)
+                gs.sel = gs.top = i;
+        }
+        if (!go || !gs.n)
+            continue;
+        const GRow *g = &gs.row[gs.sel];
+        if (g->line < 0)
+            g++;
+        struct stat st;
+        if (stat(gs.file[g->file], &st) != 0) {
+            oops("Cannot open", gs.file[g->file]);
+            continue;
+        }
+        if (!open_path(gs.file[g->file], 0)) {
+            if (nbuf < MAXBUF)
+                continue;
+            return;
+        }
+        Buf *b = cur();
+        clear_sel(b);
+        set_pos(b, g->line, 0);
+        const Line *l = ln(b, b->c.y);
+        int len, x = search_prepare() && l->len ? next_match(line_text(l), (int)l->len, 0, &len, NULL) : -1;
+        if (x >= 0) /* it may have changed */
+            select_match(b, (Pos){b->c.y, x}, len);
+        moved_cursor(b);
+        b->top = imax(b->c.y - text_h() / 2, 0);
+        b->topx = 0;
+        show_matches = true;
+        return;
+    }
+}
+
+static void cmd_folder(void)
+{
+    static Field dir, pat;
+    char d[PATH_MAX];
+    Item it[] = {
+        {I_FIELD, 3, 2, 60, "&Find:      ", &f_find, NULL, 0},
+        {I_FIELD, 3, 4, 60, "&In folder: ", &dir, NULL, 0},
+        {I_FIELD, 3, 6, 60, "Fi&les:     ", &pat, NULL, 0},
+        {I_LABEL, 15, 7, 0, "such as *.c *.h, or nothing for all files", NULL, NULL, 0},
+        {I_CHECK, 3, 9, 0, "&Match upper and lower case", NULL, &opt_case, 0},
+        {I_CHECK, 3, 10, 0, "&Whole word", NULL, &opt_word, 0},
+        {I_CHECK, 3, 11, 0, "&Regular expression", NULL, &opt_regex, 0},
+        {I_BUTTON, 20, 13, 0, "&Search", NULL, NULL, 1},
+        {I_BUTTON, 34, 13, 0, "&Cancel", NULL, NULL, -1},
+    };
+    find_default(cur());
+    if (!dir.n) {
+        dir_of(cur(), d, sizeof d);
+        char *full = realpath(d[0] ? d : ".", NULL);
+        field_set(&dir, full ? full : ".");
+        free(full);
+    }
+    for (bool bad = false;;) {
+        if (run_form("Find in Folder", 66, 15, it, LEN(it), 0, false) != 1 || !f_find.n) {
+            if (bad)
+                field_set(&dir, "");
+            return;
+        }
+        path_join(d, sizeof d, ".", dir.n ? dir.s : ".");
+        char *full = realpath(d, NULL);
+        struct stat st;
+        bool ok = full && stat(full, &st) == 0 && S_ISDIR(st.st_mode) && strlen(full) < sizeof gs.root;
+        if (!ok) {
+            if (full)
+                errno = ENOTDIR;
+            oops("Cannot search in", dir.s);
+            bad = true;
+            free(full);
+            continue;
+        }
+        bad = false;
+        if (!search_prepare()) {
+            free(full);
+            char t[300];
+            snprintf(t, sizeof t, "The regular expression is not valid:\n%s", rx_error);
+            ask("Find in Folder", t, false, "&OK", NULL, NULL, NULL);
+            continue;
+        }
+        folder_clear();
+        snprintf(gs.root, sizeof gs.root, "%s", full);
+        snprintf(gs.pat, sizeof gs.pat, "%.250s", pat.s);
+        name_add(&gs.todo, &gs.ntodo, &gs.todocap, full);
+        break;
+    }
+    gs.used = true;
+    gs.sel = gs.top = 0;
+    gs.find = f_find;
+    gs.match_case = opt_case, gs.word = opt_word, gs.regex = opt_regex;
+    folder_results();
+}
+
+static void cmd_bookmark(void)
+{
+    Buf *b = cur();
+    int y = b->c.y;
+    bool on = !mark_at(b, y);
+    if (!mark_set(b, y, on))
+        say(true, "There are too many bookmarks.");
+    else
+        say(false, on ? "Bookmark set. Alt+J goes to the next one, Alt+K to the previous one." : "Bookmark removed.");
+}
+
+static void next_bookmark(bool backward)
+{
+    Buf *b = cur();
+    if (!b->nbm) {
+        say(false, "There are no bookmarks. Alt+M sets one on this line.");
+        return;
+    }
+    int i = backward ? mark_find(b, b->c.y) - 1 : mark_find(b, b->c.y + 1);
+    i = (i + b->nbm) % b->nbm;
+    set_pos(b, b->bm[i], 0);
+    clear_sel(b);
+    moved_cursor(b);
+    say(false, "Bookmark %d of %d", i + 1, b->nbm);
+}
+
+/* Removes the blanks at the ends of the selected lines, or of all lines. */
+static void cmd_trim(void)
+{
+    Buf *b = cur();
+    int first = 0, last = b->n - 1, count = 0;
+    if (has_sel(b) || col_on(b))
+        sel_lines(b, &first, &last);
+    group_begin(b);
+    for (int y = first; y <= last; y++) {
+        const Line *l = ln(b, y);
+        int n = (int)l->len, k = n;
+        while (k > 0 && (l->s[k - 1] == ' ' || l->s[k - 1] == '\t'))
+            k--;
+        if (k == n)
+            continue;
+        ed_delete(b, (Pos){y, k}, (Pos){y, n}, JOIN_NONE);
+        count++;
+    }
+    group_end(b);
+    if (col_on(b))
+        clear_sel(b);
+    b->c.x = imin(b->c.x, (int)ln(b, b->c.y)->len);
+    b->an.x = imin(b->an.x, (int)ln(b, clamp(b->an.y, 0, b->n - 1))->len);
+    b->want = -1;
+    if (count)
+        say(false, "Spaces were removed from the end of %d line%s.", count, count == 1 ? "" : "s");
+    else
+        say(false, "No line ends with a space.");
 }
 
 static void cmd_record(void)
@@ -5931,6 +7069,7 @@ static void cmd_help(void)
         "  Esc or F10       open the menu bar, then arrows or a letter",
         "  Alt+F, Alt+E...  open a menu directly",
         "  Mouse            menus, cursor, selection, scroll bar",
+        "  Ctrl+P           find a command or a file by its name",
         "",
         "Files",
         "  Ctrl+N  new      Ctrl+O  open     Ctrl+S  save",
@@ -5940,6 +7079,7 @@ static void cmd_help(void)
         "  F4               two windows, or one again",
         "  F7               go to the other window",
         "  Alt+Z            wrap long lines",
+        "  Alt+I            show tabs, and spaces at the ends of lines",
         "",
         "Selecting and editing",
         "  Shift+arrows     select text. If your terminal does not support",
@@ -5950,12 +7090,16 @@ static void cmd_help(void)
         "  Alt+Up, Alt+Down move the line or the selected lines",
         "  Ctrl+/           make the lines comments, or text again",
         "  Tab and Shift+Tab indent the selected lines",
+        "  Alt+Shift+arrows, or Alt+B and then arrows",
+        "                   select a block between two columns. What you type",
+        "                   goes to all of its lines. Esc ends.",
         "  Ins              insert or overwrite",
         "",
         "Moving",
         "  Ctrl+arrows      by word          Home, End     line",
         "  PgUp, PgDn       by page          Ctrl+Home/End file",
         "  Ctrl+G           go to a line     Ctrl+B  matching bracket",
+        "  Alt+M            set a bookmark   Alt+J, Alt+K  next, previous",
         "",
         "Searching",
         "  Ctrl+F  find     F3  next         Shift+F3  previous",
@@ -5963,6 +7107,9 @@ static void cmd_help(void)
         "  Regular expressions: . any character, [a-z] a set, \\d a digit,",
         "  * + ? repeat, ^ $ ends of the line, (...) a group, a|b either.",
         "  In the replacement \\1 is the first group and \\n a new line.",
+        "  Alt+L            show only the lines that have the text",
+        "  Alt+G            find in all files of a folder",
+        "  Alt+R            the results of the folder again",
         "",
         "Changes since the last save",
         "  The left edge shows them: + a new line, ~ a changed line,",
@@ -5990,15 +7137,20 @@ static bool cmd_enabled(int c)
     switch (c) {
     case C_UNDO: return b->upos > 0;
     case C_REDO: return b->upos < b->nop;
-    case C_CUT: case C_COPY: case C_DELETE: return has_sel(b);
+    case C_CUT: case C_COPY: case C_DELETE: return has_sel(b) || (col_on(b) && b->ca != b->cc);
     case C_PASTE: return clip.n > 0;
     case C_NEXT: case C_PREV: return f_find.n > 0;
     case C_NEXTFILE: return nbuf > 1;
     case C_PLAY: case C_PLAYN: return nmacro > 0 && !recording;
+    case C_NEXTMARK: case C_PREVMARK: case C_NOMARKS: return b->nbm > 0;
+    case C_RESULTS: return gs.used;
+    case C_LAST: return session_exists();
     case C_RELOAD: return b->path != NULL;
     default: return true;
     }
 }
+
+static void cmd_palette(void);
 
 static void run_cmd(int c)
 {
@@ -6006,6 +7158,13 @@ static void run_cmd(int c)
     char p[PATH_MAX], d[PATH_MAX];
     if (c != C_MARK)
         b->joinkind = JOIN_NONE;
+    if (col_on(b))
+        switch (c) { /* the commands that a block survives */
+        case C_CUT: case C_COPY: case C_PASTE: case C_DELETE: case C_LINEUP: case C_LINEDOWN: case C_COMMENT: case C_TRIM:
+        case C_COLUMN: case C_PALETTE: case C_SAVE: case C_BLANKS: case C_MARKS: case C_NUMBERS: case C_SYNTAX: case C_HELP:
+            break;
+        default: clear_sel(b); break;
+        }
     switch (c) {
     case C_NEW:
         if (nbuf == MAXBUF)
@@ -6038,7 +7197,7 @@ static void run_cmd(int c)
         break;
     case C_PASTE:
         if (clip.n)
-            insert_text(b, clip.s, clip.n, JOIN_NONE);
+            paste_text(b, clip.s, clip.n, clip_cols);
         else
             say(false, "The clipboard is empty. Use the paste key of your terminal for text from elsewhere.");
         break;
@@ -6047,7 +7206,7 @@ static void run_cmd(int c)
         b->an = (Pos){0, 0};
         set_pos(b, b->n - 1, INT_MAX);
         b->sel = true;
-        b->mark = false;
+        b->mark = b->col = false;
         b->follow = false;
         break;
     case C_MARK:
@@ -6055,10 +7214,33 @@ static void run_cmd(int c)
             b->mark = false;
         } else {
             b->an = b->c;
+            b->col = false;
             b->sel = b->mark = true;
             say(false, "Move to select, then Ctrl+C, Ctrl+X or Del. F8 ends.");
         }
         break;
+    case C_COLUMN:
+        if (col_on(b)) {
+            clear_sel(b);
+        } else if (col_start(b)) {
+            b->mark = true;
+            say(false, "Move to select a block. Then type, or use Ctrl+C, Ctrl+X or Del. Esc ends.");
+        }
+        break;
+    case C_TRIM: cmd_trim(); break;
+    case C_PALETTE: cmd_palette(); break;
+    case C_FILTER: cmd_filter(); break;
+    case C_FOLDER: cmd_folder(); break;
+    case C_RESULTS: folder_results(); break;
+    case C_SETMARK: cmd_bookmark(); break;
+    case C_NEXTMARK: case C_PREVMARK: next_bookmark(c == C_PREVMARK); break;
+    case C_NOMARKS:
+        say(false, "%d bookmark%s removed.", b->nbm, b->nbm == 1 ? "" : "s");
+        b->nbm = 0;
+        break;
+    case C_LAST: session_open(); break;
+    case C_SESSION: cfg.session = !cfg.session; config_save(); break;
+    case C_BLANKS: cfg.blanks = !cfg.blanks; config_save(); break;
     case C_DELLINE: delete_line(b); break;
     case C_DUPLINE: duplicate_line(b); break;
     case C_LINEUP: move_lines(b, -1); break;
@@ -6166,6 +7348,7 @@ static const MItem M_FILE[] = {
     {C_SAVE, "&Save", "Ctrl+S", "Save the file"},
     {C_SAVEAS, "Save &As...", "", "Save the file with another name"},
     {C_RELOAD, "&Reload", "", "Read the file again from the disk"},
+    {C_LAST, "Open Last Sess&ion", "", "Open the files and windows of the last time"},
     {C_CLOSE, "&Close", "Ctrl+W", "Close the file"},
 };
 static const MItem M_EDIT[] = {
@@ -6179,12 +7362,14 @@ static const MItem M_EDIT[] = {
     {0, NULL, NULL, NULL},
     {C_SELALL, "Select &All", "Ctrl+A", "Select the whole file"},
     {C_MARK, "&Mark Text", "F8", "Select with the arrow keys alone"},
+    {C_COLUMN, "Column &Block", "Alt+B", "Select a block between two columns, or type on many lines"},
     {0, NULL, NULL, NULL},
     {C_DELLINE, "Delete &Line", "Ctrl+K", "Delete the line of the cursor"},
     {C_DUPLINE, "Duplicate L&ine", "Ctrl+D", "Copy the line of the cursor below it"},
     {C_LINEUP, "Mo&ve Line Up", "Alt+Up", "Move the line, or the selected lines, up"},
     {C_LINEDOWN, "Move Line Do&wn", "Alt+Down", "Move the line, or the selected lines, down"},
     {C_COMMENT, "C&omment Lines", "Ctrl+/", "Make the selected lines comments, or text again"},
+    {C_TRIM, "Trim Lin&e Ends", "", "Remove spaces from the ends of the selected lines, or of all lines"},
 };
 static const MItem M_SEARCH[] = {
     {C_FIND, "&Find...", "Ctrl+F", "Find text"},
@@ -6192,8 +7377,17 @@ static const MItem M_SEARCH[] = {
     {C_PREV, "Find &Previous", "Shift+F3", "Find the same text backwards"},
     {C_REPLACE, "&Replace...", "Ctrl+R", "Find text and replace it"},
     {0, NULL, NULL, NULL},
+    {C_FILTER, "Filter L&ines...", "Alt+L", "Show only the lines that have the text"},
+    {C_FOLDER, "Find in F&older...", "Alt+G", "Find text in all files of a folder"},
+    {C_RESULTS, "Folder Res&ults...", "Alt+R", "Show the results of the folder again"},
+    {0, NULL, NULL, NULL},
     {C_GOTO, "&Go to Line...", "Ctrl+G", "Move to a line by its number"},
     {C_BRACKET, "Matching &Bracket", "Ctrl+B", "Move to the partner of the bracket at the cursor"},
+    {0, NULL, NULL, NULL},
+    {C_SETMARK, "Boo&kmark", "Alt+M", "Set a bookmark on this line, or remove it"},
+    {C_NEXTMARK, "N&ext Bookmark", "Alt+J", "Go to the next bookmark"},
+    {C_PREVMARK, "Pre&vious Bookmark", "Alt+K", "Go to the previous bookmark"},
+    {C_NOMARKS, "Re&move All Bookmarks", "", "Remove the bookmarks of this file"},
 };
 static const MItem M_TOOLS[] = {
     {C_CHANGES, "Show &Changes...", "Alt+C", "Compare the text with the file on the disk"},
@@ -6215,9 +7409,11 @@ static const MItem M_OPTIONS[] = {
     {C_SPACES, "Tab Inserts &Spaces", "", "The Tab key inserts spaces instead of a tab"},
     {C_INDENT, "&Auto Indent", "", "A new line starts below the text of the previous one"},
     {C_CRLF, "D&OS Line Endings", "", "Save this file with CR LF line endings"},
+    {C_SESSION, "&Reopen Last Session", "", "Without a file name, dcedit opens the files of the last time"},
 };
 static const MItem M_HELP[] = {
     {C_HELP, "&Keys", "F1", "The keys of the editor"},
+    {C_PALETTE, "&Find a Command...", "Ctrl+P", "Type a part of the name of a command or a file"},
     {C_ABOUT, "&About", "", "About dcedit"},
 };
 
@@ -6239,7 +7435,7 @@ static void menu_name(char *o, size_t cap, int no, const char *path, const char 
 
 static int menu_items(int m, const MItem **res)
 {
-    static MItem view[12 + MAXBUF], file[20];
+    static MItem view[13 + MAXBUF], file[21];
     static char  recent[9][100];
     static char  name[MAXBUF][100], key[MAXBUF][8];
     switch (m) {
@@ -6256,7 +7452,7 @@ static int menu_items(int m, const MItem **res)
         for (; n < LEN(M_FILE); n++)
             file[n] = M_FILE[n];
         file[n++] = (MItem){0, NULL, NULL, NULL};
-        for (int i = 0; i < nhist && k < imin(LEN(recent), imax(H - 14, 3)); i++) {
+        for (int i = 0; i < nhist && k < imin(LEN(recent), imax(H - 15, 3)); i++) {
             bool open = false;
             for (int j = 0; j < nbuf; j++)
                 open = open || (bufs[j]->abs && !strcmp(bufs[j]->abs, hist[i].path));
@@ -6274,6 +7470,7 @@ static int menu_items(int m, const MItem **res)
     view[n++] = (MItem){C_NUMBERS, "&Line Numbers", "", "Show the number of each line"};
     view[n++] = (MItem){C_SYNTAX, "&Syntax Colors", "", "Color the code by its type"};
     view[n++] = (MItem){C_WRAP, "&Word Wrap", "Alt+Z", "Continue long lines on the next row"};
+    view[n++] = (MItem){C_BLANKS, "&Invisible Characters", "Alt+I", "Show tabs, and spaces at the ends of lines"};
     view[n++] = (MItem){C_MARKS, "&Change Marks", "", "Show at the left edge what has changed since the last save"};
     view[n++] = (MItem){0, NULL, NULL, NULL};
     view[n++] = (MItem){C_SPLIT, "S&plit Window", "F4", "Show two windows, or one again"};
@@ -6305,7 +7502,11 @@ static bool cmd_checked(int c)
     case C_SPACES: return b->spaces;
     case C_INDENT: return cfg.indent;
     case C_CRLF: return b->crlf;
-    case C_MARK: return b->mark;
+    case C_MARK: return b->mark && !b->col;
+    case C_COLUMN: return col_on(b);
+    case C_BLANKS: return cfg.blanks;
+    case C_SESSION: return cfg.session;
+    case C_SETMARK: return mark_at(b, b->c.y);
     default: return c == C_FILE + curbuf;
     }
 }
@@ -6424,6 +7625,158 @@ static int run_menu(int m, bool open)
     }
 }
 
+/* Find a Command: all commands and files in one list that gets shorter as the
+ * text is typed. */
+typedef struct {
+    int         cmd, score, no;
+    char        text[200]; /* what is shown and searched */
+    const char *key, *hint;
+} PItem;
+
+static int pitem_cmp(const void *pa, const void *pb)
+{
+    const PItem *a = pa, *b = pb;
+    return a->score != b->score ? b->score - a->score : a->no - b->no;
+}
+
+/* 0: some word of the query is missing */
+static int palette_score(const PItem *p, const char *query)
+{
+    char q[256], t[200], h[200], *save = NULL;
+    int n = (int)strnlen(p->text, sizeof t - 1), k = (int)strnlen(p->hint, sizeof h - 1), score = 1;
+    snprintf(q, sizeof q, "%.250s", query);
+    fold(q, q, (int)strlen(q));
+    fold(t, p->text, n);
+    fold(h, p->hint, k);
+    t[n] = h[k] = 0;
+    for (char *w = strtok_r(q, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
+        const char *s = strstr(t, w);
+        int best = strstr(h, w) ? 1 : 0;
+        for (; s; s = strstr(s + 1, w))
+            best = imax(best, s == t || !is_word(s[-1]) ? 4 : 2);
+        if (!best)
+            return 0;
+        score += best;
+    }
+    return score;
+}
+
+static void cmd_palette(void)
+{
+    Field f = {0};
+    int n = 0, count = 0, sel = 0, top = 0, cap = 0;
+    PItem *a = NULL;
+    Ev e;
+    for (bool fresh = true;;) {
+        if (fresh) {
+            n = 0;
+            long line = strspn(f.s, "0123456789") == (size_t)f.n && f.n ? strtol(f.s, NULL, 10) : 0;
+            for (int m = 0; m <= LEN(MENU_TITLE); m++) { /* the last round: open and recent files */
+                const MItem *it = NULL;
+                int k = m < LEN(MENU_TITLE) ? menu_items(m, &it) : nbuf + nhist;
+                for (int i = 0; i < k; i++) {
+                    if (n == cap)
+                        a = xrealloc(a, (size_t)(cap = cap * 2 + 128) * sizeof *a);
+                    PItem *p = &a[n];
+                    *p = (PItem){.no = n, .key = "", .hint = ""};
+                    if (it) {
+                        if (!it[i].cmd || it[i].cmd == C_PALETTE || (it[i].cmd >= C_FILE && it[i].cmd < C_BLUE))
+                            continue;
+                        p->cmd = it[i].cmd;
+                        p->key = it[i].key;
+                        p->hint = it[i].hint;
+                        size_t o = 0;
+                        for (const char *s = it[i].label; *s && o + 1 < sizeof p->text; s++)
+                            if (*s != '&')
+                                p->text[o++] = *s;
+                        snprintf(p->text + o, sizeof p->text - o, "  (%s)", MENU_TITLE[m] + 1);
+                    } else if (i < nbuf) {
+                        p->cmd = C_FILE + i;
+                        p->key = "open file";
+                        snprintf(p->text, sizeof p->text, "%.190s", title_of(bufs[i]));
+                    } else {
+                        bool open = false;
+                        for (int j = 0; j < nbuf; j++)
+                            open = open || (bufs[j]->abs && !strcmp(bufs[j]->abs, hist[i - nbuf].path));
+                        if (open || strlen(hist[i - nbuf].path) >= sizeof p->text)
+                            continue;
+                        p->cmd = C_RECENT + i - nbuf;
+                        p->key = "recent file";
+                        snprintf(p->text, sizeof p->text, "%s", hist[i - nbuf].path);
+                    }
+                    p->score = palette_score(p, f.s);
+                    n += p->score > 0;
+                }
+            }
+            if (line > 0) {
+                if (n == cap)
+                    a = xrealloc(a, (size_t)(cap = cap * 2 + 128) * sizeof *a);
+                a[n] = (PItem){.cmd = C_NONE, .score = INT_MAX, .key = "", .hint = ""};
+                snprintf(a[n++].text, sizeof a->text, "Go to line %ld", line);
+            }
+            count = n;
+            if (n)
+                qsort(a, (size_t)n, sizeof *a, pitem_cmp);
+            sel = top = 0;
+            fresh = false;
+        }
+        int w = imin(imax(W - 8, 20), 72), h = clamp(H - 6, 5, 20), x = imax((W - w) / 2, 0), y = 2, rows = imax(h - 4, 1);
+        top = clamp(clamp(top, sel - rows + 1, sel), 0, count - rows);
+        if (!input_pending()) {
+            draw_all(-1, count && a[sel].hint[0] ? a[sel].hint : "Type a part of the name of a command or a file");
+            curx = -1;
+            draw_box(x, y, w, h, A_DLG, "Find a Command");
+            field_draw(&f, x + 2, y + 1, w - 4, true);
+            for (int i = 0; i < rows && top + i < count; i++) {
+                const PItem *p = &a[top + i];
+                bool on = top + i == sel, en = !p->cmd || cmd_enabled(p->cmd);
+                int at = on ? A_LSEL : en ? A_LIST : A_MOFF, kw = (int)strlen(p->key);
+                fill(x + 1, y + 3 + i, w - 2, 1, ' ', at);
+                if (p->cmd && cmd_checked(p->cmd))
+                    put(x + 1, y + 3 + i, glyph(0x2022, '*'), at);
+                put_path(x + 3, y + 3 + i, p->text, at, w - 7 - kw);
+                put_str(x + w - 2 - kw, y + 3 + i, p->key, at, kw);
+            }
+            if (!count)
+                put_str(x + 3, y + 3, "(nothing has this name)", A_MOFF, w - 5);
+            if (count > rows)
+                put(x + w - 1, y + 3 + thumb_pos(rows, sel, count - 1), glyph(0x2588, '#'), A_DLG);
+            screen_flush();
+        }
+        get_event(&e);
+        bool go = false;
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q') || e.key == CT('p'))
+            break;
+        if (e.key == K_MOUSE && e.m == M_DOWN && (e.mx < x || e.mx >= x + w || e.my < y || e.my >= y + h))
+            break;
+        if (list_key(&e, y + 3, rows, count, &sel, &top, &go)) {
+            go = go || (e.key == K_MOUSE && e.m == M_DOWN);
+        } else if (e.key != K_MOUSE) {
+            char old[sizeof f.s];
+            memcpy(old, f.s, (size_t)f.n + 1);
+            field_key(&f, &e);
+            fresh = strcmp(old, f.s) != 0;
+        }
+        if (!go)
+            continue;
+        PItem p = a[sel];
+        free(a);
+        if (!p.cmd) {
+            Buf *b = cur();
+            long v = strtol(f.s, NULL, 10);
+            set_pos(b, v > b->n ? b->n - 1 : (int)v - 1, 0);
+            clear_sel(b);
+            moved_cursor(b);
+        } else if (cmd_enabled(p.cmd)) {
+            run_cmd(p.cmd);
+        } else {
+            say(false, "%.100s cannot be used now.", p.text);
+        }
+        return;
+    }
+    free(a);
+}
+
 /* ---- 15 main ---------------------------------------------------------- */
 
 static void mouse_event(Buf *b, const Ev *e)
@@ -6452,6 +7805,8 @@ static void mouse_event(Buf *b, const Ev *e)
     int h = text_h(), y0 = text_y();
     if (e->m == M_UP) {
         drag = D_NONE;
+        if (col_on(b) && b->an.y == b->c.y && b->ca == b->cc) /* a click without moving */
+            clear_sel(b);
         return;
     }
     if (e->m == M_DOWN) {
@@ -6491,7 +7846,14 @@ static void mouse_event(Buf *b, const Ev *e)
         split_rows = clamp(e->my - 2, 2, H - 7);
     } else if (drag == D_TEXT) {
         Pos p = screen_pos(b, e->mx, e->my);
-        int y = p.y;
+        int y = p.y, col = clamp(e->mx - text_x(b) + b->left, 0, COL_MAX);
+        if (e->m == M_DOWN ? (e->mod & ALT) && !cfg.wrap : col_on(b)) { /* Alt: a block */
+            bool start = e->m == M_DOWN;
+            b->mark = false;
+            col_place(b, start ? y : b->an.y, start ? col : b->ca, y, col);
+            b->joinkind = JOIN_NONE;
+            return;
+        }
         bool more = e->m == M_DRAG || (e->mod & SHIFT);
         if (more && !b->sel)
             b->an = b->c;
@@ -6500,6 +7862,7 @@ static void mouse_event(Buf *b, const Ev *e)
             b->an = p;
         }
         b->sel = true;
+        b->col = false;
         b->c = p;
         moved_cursor(b);
         const Line *l = ln(b, y);
@@ -6523,6 +7886,13 @@ static bool move_key(Buf *b, const Ev *e)
     bool ctrl = e->mod & CTRL, extend = (e->mod & SHIFT) || b->mark;
     if (e->key < K_UP || e->key > K_PGDN)
         return false;
+    if (col_on(b) ? extend : (e->mod & SHIFT) && (e->mod & ALT)) {
+        if (col_on(b) || col_start(b))
+            col_move(b, e);
+        return true;
+    }
+    if (col_on(b))
+        clear_sel(b);
     Pos old = b->c;
     if (has_sel(b) && !extend && !ctrl && (e->key == K_LEFT || e->key == K_RIGHT)) {
         Pos s, t;
@@ -6570,6 +7940,7 @@ static bool move_key(Buf *b, const Ev *e)
     if (extend && !b->sel) {
         b->an = old;
         b->sel = true;
+        b->col = false;
     } else if (!extend) {
         b->sel = false;
     }
@@ -6623,6 +7994,10 @@ static void handle(const Ev *e)
             c = C_NEXTCHG;
         if (k == 'p')
             c = C_PREVCHG;
+        static const char KEY[] = "bgijklmr";
+        static const uint8_t CMD[] = {C_COLUMN, C_FOLDER, C_BLANKS, C_NEXTMARK, C_PREVMARK, C_FILTER, C_SETMARK, C_RESULTS};
+        if (k > 0 && k < 128 && strchr(KEY, k))
+            c = CMD[strchr(KEY, k) - KEY];
         for (int i = 0; i < LEN(MENU_TITLE) && !c; i++)
             if (hot_letter(MENU_TITLE[i]) == k)
                 c = run_menu(i, true);
@@ -6633,17 +8008,23 @@ static void handle(const Ev *e)
     switch (k) {
     case K_ESC:
         show_matches = false;
-        if (b->mark) {
+        if (b->mark || col_on(b)) {
             clear_sel(b);
             return;
         }
         c = run_menu(0, false);
         break;
     case K_F10: c = run_menu(0, false); break;
-    case K_ENTER: new_line(b, cfg.indent && (playing || !input_pending())); return; /* not when text is streaming in */
+    case K_ENTER:
+        if (col_on(b)) {
+            clear_sel(b);
+            return;
+        }
+        new_line(b, cfg.indent && (playing || !input_pending())); /* not when text is streaming in */
+        return;
     case K_BS: delete_key(b, true, false); return;
     case K_DEL:
-        if ((e->mod & SHIFT) && has_sel(b))
+        if ((e->mod & SHIFT) && cmd_enabled(C_CUT))
             c = C_CUT;
         else {
             delete_key(b, false, e->mod & CTRL);
@@ -6670,6 +8051,7 @@ static void handle(const Ev *e)
     case K_F6: c = C_NEXTFILE; break;
     case K_F7: c = C_OTHER; break;
     case K_F9: c = C_RECORD; break;
+    case CT('p'): c = C_PALETTE; break;
     case CT('b'): c = C_BRACKET; break;
     case CT('n'): c = C_NEW; break;
     case CT('o'): c = C_OPEN; break;
@@ -6692,6 +8074,10 @@ static void handle(const Ev *e)
             char u[4];
             int n = enc((uint32_t)k, u);
             const Line *l = ln(b, b->c.y);
+            if (col_on(b)) {
+                col_insert(b, u, (size_t)n, false);
+                return;
+            }
             if (overwrite && !has_sel(b) && b->c.x < (int)l->len) {
                 group_begin(b);
                 ed_delete(b, b->c, step_right(b, b->c), JOIN_NONE);
@@ -6785,6 +8171,7 @@ static const char USAGE[] =
     "  +LINE               put the cursor on this line of the next file\n"
     "  -                   read the text from standard input\n"
     "  -f, --follow        show new lines as the files grow, like tail -f\n"
+    "  -l, --last          open the files and windows of the last time\n"
     "  -t, --theme NAME    dark, blue, light, green or amber\n"
     "      --color MODE    auto, true, 256, 16 or none\n"
     "      --ascii         do not use line drawing characters\n"
@@ -6826,7 +8213,7 @@ int main(int argc, char **argv)
     const char *start_dir = NULL;
     char problem[300] = "";
     int line = 0;
-    bool opts = true, follow = false;
+    bool opts = true, follow = false, last = false;
     if (argc == 3 && !strcmp(argv[1], "--write-file"))
         return write_file(argv[2]);
     term_detect();
@@ -6858,6 +8245,8 @@ int main(int argc, char **argv)
                         fail("unknown color mode '%s' (auto, true, 256, 16, none)", v);
                 } else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) {
                     follow = true;
+                } else if (!strcmp(a, "-l") || !strcmp(a, "--last")) {
+                    last = true;
                 } else if (!strcmp(a, "--ascii")) {
                     ascii_only = true;
                 } else if (!strcmp(a, "--unicode")) {
@@ -6912,6 +8301,7 @@ int main(int argc, char **argv)
         if (problem[0])
             fail("%s", problem);
         bufs[nbuf++] = buf_new();
+        last = last || (cfg.session && !start_dir && session_exists());
     } else if (problem[0]) {
         say(true, "%s", problem);
     }
@@ -6927,6 +8317,12 @@ int main(int argc, char **argv)
             backup_offer(bufs[i]);
         }
     curbuf = 0;
+    if (last) {
+        bool files = bufs[0]->path != NULL;
+        session_open();
+        if (files) /* those that were named come first */
+            set_cur(0);
+    }
     for (int i = 0; i < nbuf && follow; i++)
         if (bufs[i]->exists && !is_dirty(bufs[i])) {
             bufs[i]->tail = true;
@@ -6956,6 +8352,7 @@ int main(int argc, char **argv)
             history_note(bufs[i]);
     }
     history_note(cur());
+    session_save();
 #ifdef __SANITIZE_ADDRESS__ /* let the leak checker see only real leaks */
     for (int i = 0; i < nbuf; i++)
         buf_free(bufs[i]);
@@ -6964,6 +8361,8 @@ int main(int argc, char **argv)
     macro_cut(0);
     free(macro);
     free(match);
+    folder_clear();
+    free(gs.todo), free(gs.queue), free(gs.file), free(gs.row);
     free(back), free(front), free(out.s), free(paste.s), free(clip.s), free(folded.s);
     back = front = NULL;
 #endif

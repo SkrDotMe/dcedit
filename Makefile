@@ -1,6 +1,9 @@
 CC      ?= cc
 CFLAGS  ?= -O2
 PREFIX  ?= /usr/local
+MAN      = $(PREFIX)/share/man/man1
+BASH_DIR = $(PREFIX)/share/bash-completion/completions
+ZSH_DIR  = $(PREFIX)/share/zsh/site-functions
 WARN     = -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes
 
 ALL_CFLAGS  = -std=gnu11 $(WARN) -fstack-protector-strong $(CFLAGS)
@@ -23,9 +26,13 @@ test: debug
 
 install: dcedit
 	install -Dm755 dcedit $(DESTDIR)$(PREFIX)/bin/dcedit
+	install -Dm644 dcedit.1 $(DESTDIR)$(MAN)/dcedit.1
+	install -Dm644 completions/dcedit.bash $(DESTDIR)$(BASH_DIR)/dcedit
+	install -Dm644 completions/_dcedit $(DESTDIR)$(ZSH_DIR)/_dcedit
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/dcedit
+	rm -f $(DESTDIR)$(PREFIX)/bin/dcedit $(DESTDIR)$(MAN)/dcedit.1 \
+		$(DESTDIR)$(BASH_DIR)/dcedit $(DESTDIR)$(ZSH_DIR)/_dcedit
 
 clean:
 	rm -f dcedit dcedit-static dcedit-debug
