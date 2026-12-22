@@ -3,7 +3,7 @@ _dcedit() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]} words=
     COMPREPLY=()
     case $prev in
-    -t | --theme) words='dark blue light green amber' ;;
+    -t | --theme) words='default midnight nord gruvbox dracula solarized ember paper green snow amber contrast colorblind mono terminal aurora forest candy lagoon neon fjord harvest tokyo-night catppuccin rose-pine slate teletext blue' ;;
     --color) words='auto true 256 16 none' ;;
     *)
         # file names are left to "complete -o default"

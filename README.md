@@ -105,15 +105,57 @@ select with the mouse as the terminal does, or start with `--no-mouse`.
 |---|---|
 | `-f`, `--follow` | show new lines as the files grow |
 | `-l`, `--last` | open the files and windows of the last time |
-| `-t`, `--theme NAME` | `dark` (the default), `blue`, `light`, `green` or `amber` |
+| `-t`, `--theme NAME` | the colors for this time, see [Themes](#themes) |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
 | `--ascii`, `--unicode` | draw lines with ASCII or with line characters |
 | `--no-mouse` | leave the mouse to the terminal |
+
+## Settings
 
 The choices of the Options and View menus are kept in `~/.config/dcedit/config`.
 Two settings are only in that file: `backup = 30` is the number of seconds
 between backups of unsaved text, and `history = no` stops dcedit from remembering
 recent files, bookmarks and sessions. `0` as the number of seconds turns the timed backups off.
+
+## Themes
+
+| Theme | |
+|---|---|
+| `default` | the original dark look |
+| `midnight` | dark blue with clear colors |
+| `nord`, `gruvbox`, `dracula`, `solarized`, `tokyo-night`, `catppuccin`, `rose-pine` | the well-known palettes |
+| `ember` | glowing reds and yellows |
+| `paper`, `snow` | light: warm and cool |
+| `green`, `amber` | old monitors |
+| `contrast` | strong colors on black, the easiest to read |
+| `colorblind` | nothing depends on telling red from green |
+| `mono` | grays only |
+| `terminal` | the 16 colors and the background of your terminal |
+| `aurora`, `forest`, `candy`, `lagoon`, `neon`, `fjord`, `harvest` | more colorful ones |
+| `slate`, `teletext` | calm grays; bright colors on black, like on an old TV |
+| `blue` | MS-DOS Edit; only in dcedit, the other programs show `midnight` |
+
+Choose one with "Theme..." in the Options menu, or with `Ctrl+P`: the arrow keys show
+each at once, `Enter` keeps it and `Esc` brings the old one back. The old names `dark`
+and `light` still work; they are `default` and `snow` now.
+
+### Settings shared by the dc programs
+
+This is optional. If you make the file `~/.config/dc/config`, all dc programs that
+know it take their theme from there, and choosing one in any of them changes it for
+all:
+
+```ini
+theme = nord
+background = theme   # or terminal: leave the background alone
+color = auto         # or none, 16, 256, true
+mouse = yes
+ascii = no
+```
+
+A theme on the command line or in the configuration file of dcedit goes before
+it. Your own themes can be in `~/.config/dc/themes/NAME.theme`, with lines such as
+`background = #101418`; the names of the colors are in `dckit.h`.
 
 ## Features
 

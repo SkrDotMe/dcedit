@@ -3,7 +3,7 @@
 _arguments -s -S \
     '(-f --follow)'{-f,--follow}'[show new lines as the files grow]' \
     '(-l --last)'{-l,--last}'[open the files and windows of the last time]' \
-    '(-t --theme)'{-t,--theme}'[choose the colors]:theme:(dark blue light green amber)' \
+    '(-t --theme)'{-t,--theme}'[choose the colors]:theme:(default midnight nord gruvbox dracula solarized ember paper green snow amber contrast colorblind mono terminal aurora forest candy lagoon neon fjord harvest tokyo-night catppuccin rose-pine slate teletext blue)' \
     '--color[how many colors to use]:mode:(auto true 256 16 none)' \
     '(--unicode)--ascii[do not use line drawing characters]' \
     '(--ascii)--unicode[use line drawing characters]' \
