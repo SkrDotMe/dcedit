@@ -35,6 +35,9 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#define DCKIT_IMPLEMENTATION
+#include "dckit.h"
+
 #define VERSION "1.3.0"
 #define LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -1017,10 +1020,7 @@ enum { CM_NONE, CM_16, CM_256, CM_TRUE };
 enum {
     BLACK, BLUE, GREEN, CYAN, RED, MAGENTA, BROWN, LGRAY,
     DGRAY, LBLUE, LGREEN, LCYAN, LRED, LMAGENTA, YELLOW, WHITE,
-    INK, PANEL, MIST, SMOKE, SKY, LEAF, SAND, ROSE, LILAC, SLATE, /* dark theme */
-    PAPER, SILVER, TEXT, NAVY, FOREST, RUST, PLUM, STONE, PALE,   /* light theme */
-    GBACK, GPANEL, GDIM, GTEXT, GSOFT, GHIGH, /* green monitor */
-    OBACK, OPANEL, ODIM, OTEXT, OSOFT, OHIGH  /* amber monitor */
+    INK, PANEL, MIST, SMOKE, SKY, LEAF, SAND, ROSE, LILAC, SLATE  /* default theme */
 };
 
 static const struct {
@@ -1036,18 +1036,10 @@ static const struct {
     [SMOKE] = {0x808080, 244, 8},  [SKY] = {0x87afff, 111, 12},   [LEAF] = {0x87d787, 114, 10},
     [SAND] = {0xffd787, 222, 11},  [ROSE] = {0xff8787, 210, 9},   [LILAC] = {0xd7afff, 183, 13},
     [SLATE] = {0x005f87, 24, 6},
-    [PAPER] = {0xf8f8f8, 255, 7},  [SILVER] = {0xd0d0d0, 252, 6}, [TEXT] = {0x262626, 235, 0},
-    [NAVY] = {0x0000af, 19, 4},    [FOREST] = {0x005f00, 22, 2},  [RUST] = {0xaf5f00, 130, 1},
-    [PLUM] = {0x870087, 90, 5},    [STONE] = {0x767676, 243, 8},  [PALE] = {0xafd7ff, 153, 6},
-    [GBACK] = {0x001706, 16, 0},   [GPANEL] = {0x0c3018, 236, 0}, [GDIM] = {0x2b9a4b, 28, 2},
-    [GTEXT] = {0x33e06a, 41, 10},  [GSOFT] = {0x8ff0a4, 120, 10}, [GHIGH] = {0xd5ffd9, 194, 15},
-    [OBACK] = {0x190d00, 16, 0},   [OPANEL] = {0x3c2a0a, 236, 0}, [ODIM] = {0xb5751a, 136, 3},
-    [OTEXT] = {0xffb000, 214, 11}, [OSOFT] = {0xffd060, 221, 11}, [OHIGH] = {0xfff0c8, 230, 15},
 };
 
-static const char *const THEME_NAME[] = {"blue", "dark", "light", "green", "amber"};
-
-static const uint8_t THEME[LEN(THEME_NAME)][A_COUNT][2] = {
+/* The two looks that are only in dcedit. The others come from dckit.h. */
+static const uint8_t OWN[2][A_COUNT][2] = {
     { /* blue: MS-DOS Edit */
         [A_TEXT] = {LGRAY, BLUE},      [A_SEL] = {BLUE, LGRAY},       [A_BORDER] = {LGRAY, BLUE},
         [A_TITLE] = {BLUE, LGRAY},     [A_BAR] = {BLUE, LGRAY},       [A_THUMB] = {BLACK, LGRAY},
@@ -1062,7 +1054,7 @@ static const uint8_t THEME[LEN(THEME_NAME)][A_COUNT][2] = {
         [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, YELLOW},   [A_BRACKET] = {BLACK, LGREEN},
         [A_ADD] = {LGREEN, BLUE},      [A_CHG] = {YELLOW, BLUE},      [A_DEL] = {LRED, BLUE},
     },
-    { /* dark */
+    { /* default */
         [A_TEXT] = {MIST, INK},        [A_SEL] = {WHITE, SLATE},      [A_BORDER] = {SMOKE, INK},
         [A_TITLE] = {WHITE, PANEL},    [A_BAR] = {SMOKE, INK},        [A_THUMB] = {MIST, INK},
         [A_NUM] = {SMOKE, INK},        [A_CTRL] = {ROSE, INK},        [H_COMMENT] = {SMOKE, INK},
@@ -1076,68 +1068,113 @@ static const uint8_t THEME[LEN(THEME_NAME)][A_COUNT][2] = {
         [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, SAND},     [A_BRACKET] = {BLACK, LEAF},
         [A_ADD] = {LEAF, INK},         [A_CHG] = {SAND, INK},         [A_DEL] = {ROSE, INK},
     },
-    { /* light */
-        [A_TEXT] = {TEXT, PAPER},      [A_SEL] = {BLACK, PALE},       [A_BORDER] = {STONE, PAPER},
-        [A_TITLE] = {BLACK, SILVER},   [A_BAR] = {STONE, PAPER},      [A_THUMB] = {TEXT, PAPER},
-        [A_NUM] = {STONE, PAPER},      [A_CTRL] = {RED, PAPER},       [H_COMMENT] = {STONE, PAPER},
-        [H_STRING] = {FOREST, PAPER},  [H_NUMBER] = {PLUM, PAPER},    [H_KEYWORD] = {NAVY, PAPER},
-        [H_KEY] = {RUST, PAPER},       [H_PRE] = {PLUM, PAPER},       [A_MENU] = {BLACK, SILVER},
-        [A_MHOT] = {RED, SILVER},      [A_MSEL] = {WHITE, NAVY},      [A_MSELHOT] = {YELLOW, NAVY},
-        [A_MOFF] = {STONE, SILVER},    [A_DLG] = {BLACK, SILVER},     [A_DLGHOT] = {RED, SILVER},
-        [A_FIELD] = {BLACK, PAPER},    [A_FSEL] = {WHITE, NAVY},      [A_BTN] = {BLACK, SILVER},
-        [A_BTNF] = {WHITE, NAVY},      [A_LIST] = {BLACK, SILVER},    [A_LDIR] = {NAVY, SILVER},
-        [A_LSEL] = {WHITE, NAVY},      [A_STATUS] = {BLACK, SILVER},  [A_SHADOW] = {DGRAY, BLACK},
-        [A_ERR] = {WHITE, RED},        [A_MATCH] = {BLACK, YELLOW},   [A_BRACKET] = {BLACK, LGREEN},
-        [A_ADD] = {FOREST, PAPER},     [A_CHG] = {RUST, PAPER},       [A_DEL] = {RED, PAPER},
-    },
-    { /* green monitor */
-        [A_TEXT] = {GTEXT, GBACK},     [A_SEL] = {GBACK, GTEXT},      [A_BORDER] = {GDIM, GBACK},
-        [A_TITLE] = {GHIGH, GPANEL},   [A_BAR] = {GDIM, GBACK},       [A_THUMB] = {GTEXT, GBACK},
-        [A_NUM] = {GDIM, GBACK},       [A_CTRL] = {GHIGH, GBACK},     [H_COMMENT] = {GDIM, GBACK},
-        [H_STRING] = {GSOFT, GBACK},   [H_NUMBER] = {GSOFT, GBACK},   [H_KEYWORD] = {GHIGH, GBACK},
-        [H_KEY] = {GHIGH, GBACK},      [H_PRE] = {GSOFT, GBACK},      [A_MENU] = {GTEXT, GPANEL},
-        [A_MHOT] = {GHIGH, GPANEL},    [A_MSEL] = {GBACK, GTEXT},     [A_MSELHOT] = {GBACK, GHIGH},
-        [A_MOFF] = {GDIM, GPANEL},     [A_DLG] = {GTEXT, GPANEL},     [A_DLGHOT] = {GHIGH, GPANEL},
-        [A_FIELD] = {GHIGH, GBACK},    [A_FSEL] = {GBACK, GTEXT},     [A_BTN] = {GTEXT, GPANEL},
-        [A_BTNF] = {GBACK, GTEXT},     [A_LIST] = {GTEXT, GPANEL},    [A_LDIR] = {GHIGH, GPANEL},
-        [A_LSEL] = {GBACK, GTEXT},     [A_STATUS] = {GTEXT, GPANEL},  [A_SHADOW] = {GDIM, BLACK},
-        [A_ERR] = {WHITE, RED},        [A_MATCH] = {GBACK, GSOFT},    [A_BRACKET] = {GBACK, GHIGH},
-        [A_ADD] = {GHIGH, GBACK},      [A_CHG] = {GSOFT, GBACK},      [A_DEL] = {GDIM, GBACK},
-    },
-    { /* amber monitor */
-        [A_TEXT] = {OTEXT, OBACK},     [A_SEL] = {OBACK, OTEXT},      [A_BORDER] = {ODIM, OBACK},
-        [A_TITLE] = {OHIGH, OPANEL},   [A_BAR] = {ODIM, OBACK},       [A_THUMB] = {OTEXT, OBACK},
-        [A_NUM] = {ODIM, OBACK},       [A_CTRL] = {OHIGH, OBACK},     [H_COMMENT] = {ODIM, OBACK},
-        [H_STRING] = {OSOFT, OBACK},   [H_NUMBER] = {OSOFT, OBACK},   [H_KEYWORD] = {OHIGH, OBACK},
-        [H_KEY] = {OHIGH, OBACK},      [H_PRE] = {OSOFT, OBACK},      [A_MENU] = {OTEXT, OPANEL},
-        [A_MHOT] = {OHIGH, OPANEL},    [A_MSEL] = {OBACK, OTEXT},     [A_MSELHOT] = {OBACK, OHIGH},
-        [A_MOFF] = {ODIM, OPANEL},     [A_DLG] = {OTEXT, OPANEL},     [A_DLGHOT] = {OHIGH, OPANEL},
-        [A_FIELD] = {OHIGH, OBACK},    [A_FSEL] = {OBACK, OTEXT},     [A_BTN] = {OTEXT, OPANEL},
-        [A_BTNF] = {OBACK, OTEXT},     [A_LIST] = {OTEXT, OPANEL},    [A_LDIR] = {OHIGH, OPANEL},
-        [A_LSEL] = {OBACK, OTEXT},     [A_STATUS] = {OTEXT, OPANEL},  [A_SHADOW] = {ODIM, BLACK},
-        [A_ERR] = {WHITE, RED},        [A_MATCH] = {OBACK, OSOFT},    [A_BRACKET] = {OBACK, OHIGH},
-        [A_ADD] = {OHIGH, OBACK},      [A_CHG] = {OSOFT, OBACK},      [A_DEL] = {ODIM, OBACK},
-    },
 };
 
+/* The theme terminal, and all but the two above where there are only 16 colors:
+ * text and background, -1 is that of the terminal. */
+static const int8_t TERM16[A_COUNT][2] = {
+    [A_TEXT] = {-1, -1},    [A_SEL] = {15, 4},      [A_BORDER] = {8, -1},  [A_TITLE] = {15, 4},
+    [A_BAR] = {8, -1},      [A_THUMB] = {-1, -1},   [A_NUM] = {8, -1},     [A_CTRL] = {9, -1},
+    [H_COMMENT] = {8, -1},  [H_STRING] = {2, -1},   [H_NUMBER] = {3, -1},  [H_KEYWORD] = {12, -1},
+    [H_KEY] = {5, -1},      [H_PRE] = {6, -1},      [A_MENU] = {0, 7},     [A_MHOT] = {1, 7},
+    [A_MSEL] = {15, 4},     [A_MSELHOT] = {11, 4},  [A_MOFF] = {8, 7},     [A_DLG] = {0, 7},
+    [A_DLGHOT] = {1, 7},    [A_FIELD] = {-1, -1},   [A_FSEL] = {15, 4},    [A_BTN] = {0, 7},
+    [A_BTNF] = {15, 4},     [A_LIST] = {0, 7},      [A_LDIR] = {4, 7},     [A_LSEL] = {15, 4},
+    [A_STATUS] = {0, 7},    [A_SHADOW] = {8, 0},    [A_ERR] = {15, 1},     [A_MATCH] = {0, 3},
+    [A_BRACKET] = {0, 2},   [A_ADD] = {2, -1},      [A_CHG] = {3, -1},     [A_DEL] = {1, -1},
+};
+
+/* The roles of dckit.h for the others. */
+static const uint8_t ROLE[A_COUNT][2] = {
+    [A_TEXT] = {DK_TEXT, DK_BG},        [A_SEL] = {DK_SEL_FG, DK_SEL_BG},   [A_BORDER] = {DK_DIM, DK_BG},
+    [A_TITLE] = {DK_BRIGHT, DK_PANEL},  [A_BAR] = {DK_DIM, DK_BG},          [A_THUMB] = {DK_TEXT, DK_BG},
+    [A_NUM] = {DK_DIM, DK_BG},          [A_CTRL] = {DK_BAD, DK_BG},         [H_COMMENT] = {DK_DIM, DK_BG},
+    [H_STRING] = {DK_S2, DK_BG},        [H_NUMBER] = {DK_S5, DK_BG},        [H_KEYWORD] = {DK_S3, DK_BG},
+    [H_KEY] = {DK_S4, DK_BG},           [H_PRE] = {DK_S6, DK_BG},           [A_MENU] = {DK_TEXT, DK_PANEL},
+    [A_MHOT] = {DK_ACCENT, DK_PANEL},   [A_MSEL] = {DK_SEL_FG, DK_SEL_BG},  [A_MSELHOT] = {DK_SEL_FG, DK_SEL_BG},
+    [A_MOFF] = {DK_DIM, DK_PANEL},      [A_DLG] = {DK_TEXT, DK_PANEL},      [A_DLGHOT] = {DK_ACCENT, DK_PANEL},
+    [A_FIELD] = {DK_BRIGHT, DK_BG},     [A_FSEL] = {DK_SEL_FG, DK_SEL_BG},  [A_BTN] = {DK_TEXT, DK_PANEL},
+    [A_BTNF] = {DK_SEL_FG, DK_SEL_BG},  [A_LIST] = {DK_TEXT, DK_PANEL},     [A_LDIR] = {DK_ACCENT, DK_PANEL},
+    [A_LSEL] = {DK_SEL_FG, DK_SEL_BG},  [A_STATUS] = {DK_TEXT, DK_PANEL},   [A_SHADOW] = {DK_FAINT, DK_BG},
+    [A_ERR] = {DK_BG, DK_BAD},          [A_MATCH] = {DK_BG, DK_WARN},       [A_BRACKET] = {DK_BG, DK_GOOD},
+    [A_ADD] = {DK_GOOD, DK_BG},         [A_CHG] = {DK_WARN, DK_BG},         [A_DEL] = {DK_BAD, DK_BG},
+};
+
+static struct dk_config shared; /* settings of all dc programs */
+
+/* Themes by number: first those of dckit.h, of which 0 is the default, and then
+ * the blue of MS-DOS Edit. */
+static int theme_count(void)
+{
+    return dk_theme_count() + 1;
+}
+
+static const char *theme_name(int i)
+{
+    return i < dk_theme_count() ? dk_theme_get(i)->name : "blue";
+}
+
+static int theme_find(const char *s)
+{
+    if (!strcmp(s, "blue"))
+        return dk_theme_count();
+    return strcmp(s, "dark") ? dk_theme_find(s) : 0; /* the old name of the default */
+}
+
 static struct {
+    char own_theme[64]; /* that of the configuration file, if any */
     int  theme, tab;
     bool numbers, syntax, spaces, indent, wrap, marks, history, blanks, session;
     int  backup; /* seconds, 0: off */
-} cfg = {.theme = 1, .tab = 8, .syntax = true, .indent = true, .marks = true, .history = true, .backup = 30};
+} cfg = {.tab = 8, .syntax = true, .indent = true, .marks = true, .history = true, .backup = 30};
 
 static int  color_mode = CM_256;
 static bool ascii_only, use_mouse = true;
 static char sgr[A_COUNT][48];
 
+/* One color as SGR parameters. */
+static void theme_sgr(char *o, size_t z, int i, bool bg, bool swap)
+{
+    const struct dk_theme *t = dk_theme_get(cfg.theme);
+    if (t->kind == DK_TERMINAL || color_mode == CM_16) {
+        int c = TERM16[i][bg != swap];
+        if (c < 0 && swap && !bg)
+            c = 0; /* on a mark, which is colored */
+        if (c < 0)
+            snprintf(o, z, "%d", bg ? 49 : 39);
+        else
+            snprintf(o, z, "%d", (bg ? 40 : 30) + c + (c > 7 ? 52 : 0));
+        return;
+    }
+    int r = ROLE[i][bg != swap];
+    uint32_t c = t->c[r];
+    if (t->kind == DK_LIGHT && r >= DK_S1) /* made for charts: too pale for text */
+        c = dk_mix(c, t->c[DK_BRIGHT], 0.4);
+    if (i == A_SHADOW && bg)
+        c = dk_mix(c, 0, 0.5);
+    if (bg && r == DK_BG && i != A_SHADOW && !shared.background)
+        snprintf(o, z, "49");
+    else
+        dk_sgr(o, z, c, bg, color_mode == CM_TRUE ? 24 : 8);
+}
+
 static void colors_init(void)
 {
+    bool own = cfg.theme == 0 || cfg.theme == dk_theme_count();
     for (int i = 0; i < A_COUNT; i++) {
         bool mark = i >= A_MADD && i <= A_MDEL;
-        const uint8_t *t = THEME[cfg.theme][mark ? A_ADD + i - A_MADD : i];
+        int k = mark ? A_ADD + i - A_MADD : i;
+        const uint8_t *t = OWN[cfg.theme == 0][k];
         int f = t[mark], g = t[!mark];
         char *o = sgr[i];
         size_t z = sizeof sgr[i];
+        if (!own && color_mode != CM_NONE) {
+            char a[20], b[20];
+            theme_sgr(a, sizeof a, k, false, mark);
+            theme_sgr(b, sizeof b, k, true, mark);
+            snprintf(o, z, "\x1b[%s;%sm", a, b);
+            continue;
+        }
         if (color_mode == CM_TRUE) {
             uint32_t a = PAL[f].rgb, b = PAL[g].rgb;
             snprintf(o, z, "\x1b[38;2;%u;%u;%u;48;2;%u;%u;%um", a >> 16, a >> 8 & 255, a & 255, b >> 16,
@@ -2730,27 +2767,26 @@ static bool config_path(char *p, size_t cap, bool make)
     return true;
 }
 
-static int theme_find(const char *s)
-{
-    for (int i = 0; i < LEN(THEME_NAME); i++)
-        if (!strcmp(s, THEME_NAME[i]))
-            return i;
-    return -1;
-}
-
 static void config_load(void)
 {
-    char p[PATH_MAX], l[256], k[64], v[64];
+    char p[PATH_MAX], l[PATH_MAX], k[64], v[64];
     FILE *f = config_path(p, sizeof p, false) ? fopen(p, "re") : NULL;
+    dk_load(&shared);
+    cfg.theme = imax(shared.theme, 0);
+    if (dk_config_path(l, sizeof l), dk_get(l, "theme", v, sizeof v) && theme_find(v) >= 0)
+        cfg.theme = theme_find(v); /* blue is known only here */
     if (!f)
         return;
+    /* Older versions wrote "dark" unasked with every other setting. */
+    if (dk_get(p, "theme", v, sizeof v) && strcmp(v, "dark") && theme_find(v) >= 0) {
+        cfg.theme = theme_find(v);
+        snprintf(cfg.own_theme, sizeof cfg.own_theme, "%s", v);
+    }
     while (fgets(l, sizeof l, f)) {
         if (l[0] == '#' || sscanf(l, " %63[a-z] = %63s", k, v) != 2)
             continue;
         bool on = !strcmp(v, "on");
-        if (!strcmp(k, "theme"))
-            cfg.theme = theme_find(v) < 0 ? cfg.theme : theme_find(v);
-        else if (!strcmp(k, "tab"))
+        if (!strcmp(k, "tab"))
             cfg.tab = clamp(atoi(v), 1, 16);
         else if (!strcmp(k, "numbers"))
             cfg.numbers = on;
@@ -2783,11 +2819,11 @@ static void config_save(void)
     if (!f)
         return;
     fprintf(f, "# dcedit settings, written by the Options and View menus\n"
-               "theme = %s\ntab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\nwrap = %s\nmarks = %s\n"
+               "%s%s%stab = %d\nnumbers = %s\nsyntax = %s\nspaces = %s\nindent = %s\nwrap = %s\nmarks = %s\n"
                "invisibles = %s\nsession = %s\n"
                "# remember recent files and the place in them\nhistory = %s\n"
                "# seconds between automatic backups of unsaved text, 0 = off\nbackup = %d\n",
-            THEME_NAME[cfg.theme], cfg.tab, cfg.numbers ? "on" : "off", cfg.syntax ? "on" : "off",
+            *cfg.own_theme ? "theme = " : "", cfg.own_theme, *cfg.own_theme ? "\n" : "", cfg.tab, cfg.numbers ? "on" : "off", cfg.syntax ? "on" : "off",
             cfg.spaces ? "on" : "off", cfg.indent ? "on" : "off", cfg.wrap ? "on" : "off",
             cfg.marks ? "on" : "off", cfg.blanks ? "on" : "off", cfg.session ? "on" : "off", cfg.history ? "on" : "off", cfg.backup);
     fclose(f);
@@ -4621,7 +4657,7 @@ enum {
     C_RELOAD, C_NUMBERS, C_SYNTAX, C_WRAP, C_SPLIT, C_OTHER, C_TAIL, C_NEXTFILE,
     C_PALETTE, C_FILTER, C_FOLDER, C_RESULTS, C_SETMARK, C_NEXTMARK, C_PREVMARK, C_NOMARKS, C_COLUMN, C_TRIM, C_BLANKS,
     C_LAST, C_SESSION, C_MARKS, C_RECORD, C_PLAY, C_PLAYN, C_CHANGES, C_NEXTCHG, C_PREVCHG, C_FILE,
-    C_RECENT = C_FILE + MAXBUF, C_BLUE = C_RECENT + HISTORY, C_DARK, C_LIGHT, C_GREEN, C_AMBER, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
+    C_RECENT = C_FILE + MAXBUF, C_THEME = C_RECENT + HISTORY, C_TAB, C_SPACES, C_INDENT, C_CRLF, C_HELP, C_ABOUT
 };
 
 static bool quitting;
@@ -7151,6 +7187,7 @@ static bool cmd_enabled(int c)
 }
 
 static void cmd_palette(void);
+static void cmd_theme(void);
 
 static void run_cmd(int c)
 {
@@ -7281,12 +7318,7 @@ static void run_cmd(int c)
     case C_NUMBERS: cfg.numbers = !cfg.numbers; config_save(); break;
     case C_SYNTAX: cfg.syntax = !cfg.syntax; config_save(); break;
     case C_NEXTFILE: set_cur((curbuf + 1) % nbuf); break;
-    case C_BLUE: case C_DARK: case C_LIGHT: case C_GREEN: case C_AMBER:
-        cfg.theme = c - C_BLUE;
-        config_save();
-        colors_init();
-        front_invalidate();
-        break;
+    case C_THEME: cmd_theme(); break;
     case C_TAB: {
         static Field f;
         snprintf(p, sizeof p, "%d", cfg.tab);
@@ -7399,11 +7431,7 @@ static const MItem M_TOOLS[] = {
     {C_PLAYN, "Play &Many Times...", "", "Repeat the macro, or play it to the end of the file"},
 };
 static const MItem M_OPTIONS[] = {
-    {C_BLUE, "&Blue", "", "Colors: the blue of MS-DOS Edit"},
-    {C_DARK, "&Dark", "", "Colors: dark background"},
-    {C_LIGHT, "&Light", "", "Colors: light background"},
-    {C_GREEN, "&Green Monitor", "", "Colors: an old green monitor"},
-    {C_AMBER, "A&mber Monitor", "", "Colors: an old amber monitor"},
+    {C_THEME, "&Theme...", "", "Choose the colors"},
     {0, NULL, NULL, NULL},
     {C_TAB, "Tab &Width...", "", "How wide a tab character is shown"},
     {C_SPACES, "Tab Inserts &Spaces", "", "The Tab key inserts spaces instead of a tab"},
@@ -7498,7 +7526,6 @@ static bool cmd_checked(int c)
     case C_RECORD: return recording;
     case C_TAIL: return b->tail;
     case C_SYNTAX: return cfg.syntax;
-    case C_BLUE: case C_DARK: case C_LIGHT: case C_GREEN: case C_AMBER: return cfg.theme == c - C_BLUE;
     case C_SPACES: return b->spaces;
     case C_INDENT: return cfg.indent;
     case C_CRLF: return b->crlf;
@@ -7680,7 +7707,7 @@ static void cmd_palette(void)
                     PItem *p = &a[n];
                     *p = (PItem){.no = n, .key = "", .hint = ""};
                     if (it) {
-                        if (!it[i].cmd || it[i].cmd == C_PALETTE || (it[i].cmd >= C_FILE && it[i].cmd < C_BLUE))
+                        if (!it[i].cmd || it[i].cmd == C_PALETTE || (it[i].cmd >= C_FILE && it[i].cmd < C_THEME))
                             continue;
                         p->cmd = it[i].cmd;
                         p->key = it[i].key;
@@ -7775,6 +7802,62 @@ static void cmd_palette(void)
         return;
     }
     free(a);
+}
+
+/* A list of the themes at the right. The chosen one shows at once. */
+static void theme_show(int i)
+{
+    cfg.theme = i;
+    colors_init();
+    front_invalidate();
+}
+
+static void cmd_theme(void)
+{
+    int was = cfg.theme, n = theme_count(), sel = was, top = 0;
+    Ev e;
+    for (;;) {
+        int w = imin(30, W), rows = clamp(H - 6, 1, n), x = imax(W - w - 3, 0), y = 2;
+        top = clamp(clamp(top, sel - rows + 1, sel), 0, n - rows);
+        if (!input_pending()) {
+            draw_all(-1, "Arrows: choose  Enter: keep  Esc: bring the old one back");
+            curx = -1;
+            draw_box(x, y, w, rows + 2, A_DLG, "Theme");
+            for (int i = 0; i < rows; i++) {
+                int at = top + i == sel ? A_LSEL : A_LIST;
+                fill(x + 1, y + 1 + i, w - 2, 1, ' ', at);
+                put_str(x + 3, y + 1 + i, theme_name(top + i), at, w - 5);
+            }
+            if (n > rows)
+                put(x + w - 1, y + 1 + thumb_pos(rows, sel, n - 1), glyph(0x2588, '#'), A_DLG);
+            screen_flush();
+        }
+        get_event(&e);
+        bool go = false;
+        if (e.key == K_ESC || e.key == CT('c') || e.key == CT('q') || e.key == 'q' ||
+            (e.key == K_MOUSE && e.m == M_DOWN && (e.mx < x || e.mx >= x + w || e.my < y || e.my >= y + rows + 2))) {
+            theme_show(was);
+            return;
+        }
+        if (e.key == 't' || e.key == 'j')
+            sel = (sel + 1) % n;
+        else if (e.key == 'T' || e.key == 'k')
+            sel = (sel + n - 1) % n;
+        else
+            list_key(&e, y + 1, rows, n, &sel, &top, &go);
+        if (sel != cfg.theme)
+            theme_show(sel);
+        if (go)
+            break;
+    }
+    char p[PATH_MAX], how[100], v[64];
+    bool bad = !config_path(p, sizeof p, false) || dk_save_theme(p, theme_name(sel), how, sizeof how);
+    if (!bad && dk_get(p, "theme", v, sizeof v)) /* else it went to the shared settings */
+        snprintf(cfg.own_theme, sizeof cfg.own_theme, "%s", v);
+    if (bad)
+        say(true, "The theme could not be saved.");
+    else
+        say(false, "Theme %s, %s.", theme_name(sel), how);
 }
 
 /* ---- 15 main ---------------------------------------------------------- */
@@ -8172,7 +8255,7 @@ static const char USAGE[] =
     "  -                   read the text from standard input\n"
     "  -f, --follow        show new lines as the files grow, like tail -f\n"
     "  -l, --last          open the files and windows of the last time\n"
-    "  -t, --theme NAME    dark, blue, light, green or amber\n"
+    "  -t, --theme NAME    colors, for this time; see below\n"
     "      --color MODE    auto, true, 256, 16 or none\n"
     "      --ascii         do not use line drawing characters\n"
     "      --unicode       use them whatever the locale is\n"
@@ -8181,7 +8264,23 @@ static const char USAGE[] =
     "  -V, --version       version\n"
     "\n"
     "Settings are kept in ~/.config/dcedit/config, backups of unsaved text in\n"
-    "~/.local/state/dcedit.\n";
+    "~/.local/state/dcedit.\n"
+    "\n"
+    "Themes, also in the Options menu:\n";
+
+static void usage(void)
+{
+    int col = 0, n = theme_count();
+    fputs(USAGE, stdout);
+    for (int i = 0; i < n; i++) {
+        const char *s = theme_name(i);
+        int k = (int)strlen(s) + 2;
+        if (col + k > 76)
+            col = 0;
+        printf("%s%s%s", col ? " " : i ? "\n  " : "  ", s, i + 1 < n ? "," : "\n");
+        col += k;
+    }
+}
 
 /* dcedit --write-file PATH: saves standard input; started through sudo */
 static int write_file(const char *path)
@@ -8218,6 +8317,11 @@ int main(int argc, char **argv)
         return write_file(argv[2]);
     term_detect();
     config_load();
+    int detected = color_mode;
+    if (color_mode != CM_NONE && shared.color >= 0) /* NO_COLOR goes before the settings */
+        color_mode = shared.color == 24 ? CM_TRUE : shared.color == 8 ? CM_256 : shared.color ? CM_16 : CM_NONE;
+    use_mouse = shared.mouse != 0;
+    ascii_only = ascii_only || shared.ascii > 0;
     history_load();
     for (int pass = 0; pass < 2; pass++) { /* options first, then files */
         opts = true;
@@ -8232,7 +8336,7 @@ int main(int argc, char **argv)
                 } else if (theme) {
                     cfg.theme = theme_find(argv[++i]);
                     if (cfg.theme < 0)
-                        fail("unknown theme '%s' (dark, blue, light, green, amber)", argv[i]);
+                        fail("unknown theme '%s' (see dcedit --help)", argv[i]);
                 } else if (color) {
                     const char *v = argv[++i];
                     int m = -1;
@@ -8241,7 +8345,9 @@ int main(int argc, char **argv)
                             m = k;
                     if (m >= 0)
                         color_mode = m;
-                    else if (strcmp(v, "auto"))
+                    else if (!strcmp(v, "auto"))
+                        color_mode = detected;
+                    else
                         fail("unknown color mode '%s' (auto, true, 256, 16, none)", v);
                 } else if (!strcmp(a, "-f") || !strcmp(a, "--follow")) {
                     follow = true;
@@ -8254,7 +8360,7 @@ int main(int argc, char **argv)
                 } else if (!strcmp(a, "--no-mouse")) {
                     use_mouse = false;
                 } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-                    fputs(USAGE, stdout);
+                    usage();
                     return 0;
                 } else if (!strcmp(a, "-V") || !strcmp(a, "--version")) {
                     puts("dcedit " VERSION);

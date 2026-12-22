@@ -1038,9 +1038,10 @@ def test_macro():
 
 def test_monitor_themes():
     path("t.c", "/* a */ int x = 1; // y\n")
-    for theme, letter, rgb in (("green", "g", "48;2;0;23;6"), ("amber", "m", "48;2;25;13;0")):
+    for theme, down, rgb in (("green", 8, "48;2;0;13;1"), ("amber", 2, "48;2;15;9;0")):
         e = Ed("--color", "true", "t.c")
-        e.keys("M-o", letter)
+        e.keys("M-o", "t", *["Down"] * down, "Enter")
+        e.wait("Theme %s, saved" % theme)
         assert rgb in e.colors()
         assert "theme = " + theme in open(os.path.join(TMP, "cfg/dcedit/config")).read()
         e.quit()
@@ -1144,8 +1145,54 @@ def test_palette():
     e.keys("Enter", "Escape", "C-p").text("numbers")
     e.click_text("Line Numbers")
     assert "│  1 one" in e.keys("C-Home").screen()
-    e.keys("C-p").text("green mon").keys("Enter").screen()
-    assert "theme = green" in read("cfg/dcedit/config").decode()
+    e.keys("C-p").text("theme").keys("Enter", "Down", "Enter")
+    e.wait("Theme midnight, saved")
+    assert "theme = midnight" in read("cfg/dcedit/config").decode()
+    e.quit()
+
+
+def test_shared_theme():
+    path("t.c", "/* a */ int x = 1; // y\n")
+    nord, midnight, default = "48;2;46;52;64", "48;2;11;16;32", "48;2;28;28;28"
+    own, everyone = os.path.join(TMP, "cfg/dcedit/config"), os.path.join(TMP, "cfg/dc/config")
+    for d in "dcedit", "dc":
+        os.makedirs(os.path.join(TMP, "cfg", d), exist_ok=True)
+    path("cfg/dcedit/config", "theme = dark\nnumbers = on\n")  # as older versions wrote unasked
+    e = Ed("--color", "true", "t.c")
+    assert default in e.colors()
+    e.quit()
+    path("cfg/dc/config", "# mine\ntheme = nord\ncolor = true\n")
+    e = Ed("t.c")
+    assert nord in e.colors()
+    e.keys("M-o", "t", "Up")
+    e.wait("bring the old one back")
+    assert midnight in e.colors()
+    e.keys("Escape")
+    assert nord in e.colors() and midnight not in e.colors()
+    e.keys("M-v", "l").screen()  # another setting does not bring the theme along
+    assert "theme" not in open(own).read()
+    e.keys("M-o", "t", "Up", "Enter")
+    e.wait("saved for all")
+    assert open(everyone).read() == "# mine\ntheme = midnight\ncolor = true\n"
+    assert "theme" not in open(own).read()
+    e.quit()
+    path("cfg/dcedit/config", "theme = blue\n")
+    e = Ed("t.c")
+    assert "48;2;0;0;170" in e.colors()
+    e.keys("M-v", "l", "M-o", "t", "Up", "Enter")
+    e.wait("Theme teletext, saved")
+    assert "theme = teletext" in open(own).read() and "midnight" in open(everyone).read()
+    e.quit()
+    e = Ed("--theme", "light", "t.c")
+    assert "48;2;240;246;252" in e.colors()
+    e.quit()
+    path("cfg/dc/config", "theme = nord\nbackground = terminal\n")
+    os.remove(own)
+    e = Ed("--color", "true", "t.c")
+    assert nord not in e.colors() and "38;2;" in e.colors()
+    e.quit()
+    e = Ed("--theme", "terminal", "t.c")
+    assert "8;2;" not in e.colors() and "8;5;" not in e.colors()
     e.quit()
 
 

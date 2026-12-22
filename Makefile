@@ -9,15 +9,15 @@ WARN     = -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes
 ALL_CFLAGS  = -std=gnu11 $(WARN) -fstack-protector-strong $(CFLAGS)
 ALL_LDFLAGS = -Wl,-z,relro,-z,now $(LDFLAGS)
 
-dcedit: dcedit.c
+dcedit: dcedit.c dckit.h
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(ALL_LDFLAGS) -o $@ $<
 
 # One file that runs on any Linux with the same processor architecture.
-static: dcedit.c
+static: dcedit.c dckit.h
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(ALL_LDFLAGS) -static -s -o dcedit-static $<
 
 # Build with memory and undefined-behaviour checks, for testing.
-debug: dcedit.c
+debug: dcedit.c dckit.h
 	$(CC) -std=gnu11 $(WARN) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 		-fno-omit-frame-pointer -o dcedit-debug $<
 
