@@ -55,6 +55,18 @@ libraries. You can copy it to other Linux machines with the same processor
 architecture. `make install` also installs the manual page (`man dcedit`) and
 completion of the options for bash and zsh. `make test` runs the tests; it needs python3 and tmux.
 
+### Optional: libraries for testing
+
+**You can skip this.** Building with `make`, installing and using dcedit do not need it.
+Only `make test` and `make debug` use AddressSanitizer and
+UndefinedBehaviorSanitizer, which look for memory errors. If the linker then says
+`cannot find libasan.so`, install them:
+
+| System | Command |
+|---|---|
+| Fedora, RHEL, Rocky, Alma | `sudo dnf install libasan libubsan` |
+| Debian, Ubuntu | `sudo apt install build-essential`, which has them |
+
 ## Usage
 
 ```sh
